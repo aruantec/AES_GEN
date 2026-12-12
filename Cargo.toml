@@ -1,0 +1,27 @@
+[package]
+name = "aruangen"
+version = "0.1.0"
+edition = "2024"
+description = "Sega console emulator cores (Mega Drive / Genesis) — standalone library, written from public hardware documentation"
+license = "MIT"
+
+[dependencies]
+# The 68000 and Z80 cores (and their savestate serializer) come from
+# AruanCPSX. A `paths` override in ~/.cargo/config.toml can build a
+# local AruanCPSX checkout instead.
+aruan-m68k = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
+aruan-z80 = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
+aruan-snap = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+
+[dev-dependencies]
+png = "0.17"
+aruan-m68k = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Game-boot tests run millions of instructions.
+[profile.test]
+opt-level = 3
