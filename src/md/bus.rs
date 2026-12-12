@@ -9,6 +9,9 @@
 //! plus any wait the access had to make). The Z80 is caught up lazily the
 //! same way: before the 68000 touches its bus, its reset / bus-request
 //! lines or the sound chips, and at every video event.
+//!
+//! With a 32X attached (`mars`), its block is caught up the same way:
+//! before every 68000 access to it and at every video event.
 
 use aruan_m68k::Bus as M68kBus;
 use aruan_snap::{Reader, Writer};
@@ -18,6 +21,7 @@ use super::audio::Audio;
 use super::cart::Cart;
 use super::io::Io;
 use super::vdp::{LINE_MCLK, Vdp};
+use crate::mars::adapter::Adapter;
 
 /// YM2612 busy time after a data write (32 of its internal cycles).
 const YM_BUSY_MCLK: u64 = 32 * 6 * 7;
@@ -53,6 +57,8 @@ pub struct Bus {
     /// Last instruction word fetched (what the open data bus holds).
     last_fetch: u16,
     ym_busy_until: u64,
+    /// The 32X, when attached.
+    pub mars: Option<Box<Adapter>>,
 }
 
 impl Bus {
@@ -76,6 +82,7 @@ impl Bus {
             stall: 0,
             last_fetch: 0,
             ym_busy_until: 0,
+            mars: None,
         }
     }
 
@@ -310,7 +317,82 @@ impl Bus {
         let t = self.cpu_time;
         self.vdp_run(t);
         self.z80_sync(t);
+        self.mars_sync(t);
         self.audio_run(t);
+    }
+
+    // ------------------------------------------------------------------
+    // 32X.
+
+    /// Bring the 32X up to master clock `t` and hand its sound to the
+    /// mixer.
+    #[inline]
+    pub fn mars_sync(&mut self, t: u64) {
+        if let Some(m) = self.mars.as_mut() {
+            m.s.active_lines = self.vdp.active_lines();
+            m.run_until(&self.cart, t);
+            if !m.s.pwm_log.is_empty() {
+                self.audio.ext_log.append(&mut m.s.pwm_log);
+            }
+        }
+    }
+
+    /// The adapter is enabled: the 68000 sees its vector ROM at
+    /// $000000-$0000FF (the cartridge shows at $000100-$3FFFFF only in
+    /// ROM-to-VRAM DMA mode, RV = 1).
+    #[inline]
+    fn mars_vectors(&self) -> bool {
+        self.mars.as_ref().is_some_and(|m| m.s.aden)
+    }
+
+    /// $A130EC-$A130EF and $A15100-$A153FF with a 32X attached.
+    #[inline]
+    fn mars_io(&self, addr: u32) -> bool {
+        self.mars.is_some() && matches!(addr & 0xFFFF, 0x30EC..=0x30EF | 0x5100..=0x53FF)
+    }
+
+    fn mars_vector16(&self, addr: u32) -> u16 {
+        let m = self.mars.as_ref().expect("32X");
+        let a = (addr & 0xFE) as usize;
+        match a {
+            0x70 => (m.s.hint_vector >> 16) as u16,
+            0x72 => m.s.hint_vector as u16,
+            _ => u16::from_be_bytes([m.s.vec_rom[a], m.s.vec_rom[a + 1]]),
+        }
+    }
+
+    /// The level-4 vector is RAM.
+    fn mars_vector_write(&mut self, addr: u32, v: u16, size: u8) {
+        let m = self.mars.as_mut().expect("32X");
+        let a = addr & 0xFF;
+        if !(0x70..0x74).contains(&a) {
+            return;
+        }
+        let sh = if size == 2 { (2 - (a & 2)) * 8 } else { (3 - (a & 3)) * 8 };
+        let mask = if size == 2 { 0xFFFFu32 } else { 0xFF };
+        m.s.hint_vector = (m.s.hint_vector & !(mask << sh)) | ((v as u32 & mask) << sh);
+    }
+
+    /// Cartridge offset of a 68000 access at $880000-$9FFFFF.
+    #[inline]
+    fn mars_rom(&self, addr: u32) -> u32 {
+        self.mars.as_ref().expect("32X").rom_offset(addr)
+    }
+
+    fn mars_read16(&mut self, addr: u32) -> u16 {
+        let t = self.now();
+        self.mars_sync(t);
+        let (v, wait) = self.mars.as_mut().expect("32X").md_read16(addr);
+        self.stall += wait as u64 * 7;
+        v
+    }
+
+    fn mars_write(&mut self, addr: u32, v: u16, size: u8) {
+        let t = self.now();
+        self.mars_sync(t);
+        let Bus { mars, cart, .. } = self;
+        let wait = mars.as_mut().expect("32X").md_write(cart, addr, v, size);
+        self.stall += wait as u64 * 7;
     }
 
     pub fn save(&self, w: &mut Writer) {
@@ -353,11 +435,17 @@ impl Bus {
     /// A word of ROM or work RAM, read without side effects.
     #[inline]
     fn program_word(&self, addr: u32) -> Option<u16> {
-        if addr < 0x40_0000 && self.cart.sram.is_none() && self.cart.eeprom.is_none() {
+        let plain = self.cart.sram.is_none() && self.cart.eeprom.is_none();
+        if addr < 0x40_0000 && plain {
+            if addr < 0x100 && self.mars.is_some() {
+                return None;
+            }
             Some(self.cart.peek16(addr))
         } else if addr >= 0xE0_0000 {
             let i = (addr & 0xFFFF) as usize;
             Some(u16::from_be_bytes([self.ram[i], self.ram[i + 1]]))
+        } else if (0x88_0000..0xA0_0000).contains(&addr) && plain && self.mars.is_some() {
+            Some(self.cart.peek16(self.mars_rom(addr)))
         } else {
             None
         }
@@ -381,9 +469,21 @@ impl M68kBus for Bus {
     #[inline]
     fn read8(&mut self, addr: u32) -> u8 {
         match addr >> 16 {
+            0x00 if addr < 0x100 && self.mars_vectors() => {
+                let w = self.mars_vector16(addr);
+                if addr & 1 == 0 { (w >> 8) as u8 } else { w as u8 }
+            }
             0x00..=0x3F => self.cart.read8(addr),
             0xE0..=0xFF => self.ram[(addr & 0xFFFF) as usize],
             0xA0 => self.z80_area_read(addr),
+            0x84..=0x87 | 0xA1 if self.mars_io(addr) || (addr >> 16 != 0xA1 && self.mars.is_some()) => {
+                let w = self.mars_read16(addr & !1);
+                if addr & 1 == 0 { (w >> 8) as u8 } else { w as u8 }
+            }
+            0x88..=0x9F if self.mars.is_some() => {
+                let o = self.mars_rom(addr);
+                self.cart.read8(o)
+            }
             0xA1 => self.io_area_read8(addr),
             0xC0..=0xDF if Self::valid_vdp(addr) => {
                 let w = self.vdp_read16(addr & !1);
@@ -406,7 +506,15 @@ impl M68kBus for Bus {
     #[inline]
     fn read16(&mut self, addr: u32) -> u16 {
         match addr >> 16 {
+            0x00 if addr < 0x100 && self.mars_vectors() => self.mars_vector16(addr),
             0x00..=0x3F => self.cart.read16(addr),
+            0x84..=0x87 | 0xA1 if self.mars_io(addr) || (addr >> 16 != 0xA1 && self.mars.is_some()) => {
+                self.mars_read16(addr)
+            }
+            0x88..=0x9F if self.mars.is_some() => {
+                let o = self.mars_rom(addr);
+                self.cart.read16(o)
+            }
             0xE0..=0xFF => {
                 let i = (addr & 0xFFFF) as usize;
                 u16::from_be_bytes([self.ram[i], self.ram[i + 1]])
@@ -436,7 +544,15 @@ impl M68kBus for Bus {
     #[inline]
     fn write8(&mut self, addr: u32, val: u8) {
         match addr >> 16 {
+            0x00 if addr < 0x100 && self.mars_vectors() => self.mars_vector_write(addr, val as u16, 1),
             0x00..=0x3F => self.cart.write8(addr, val),
+            0x84..=0x87 | 0xA1 if self.mars_io(addr) || (addr >> 16 != 0xA1 && self.mars.is_some()) => {
+                self.mars_write(addr, val as u16, 1)
+            }
+            0x88..=0x9F if self.mars.is_some() => {
+                let o = self.mars_rom(addr);
+                self.cart.write8(o, val)
+            }
             0xE0..=0xFF => self.ram[(addr & 0xFFFF) as usize] = val,
             0xA0 => self.z80_area_write(addr, val),
             0xA1 => self.io_area_write8(addr, val),
@@ -458,7 +574,15 @@ impl M68kBus for Bus {
     #[inline]
     fn write16(&mut self, addr: u32, val: u16) {
         match addr >> 16 {
+            0x00 if addr < 0x100 && self.mars_vectors() => self.mars_vector_write(addr, val, 2),
             0x00..=0x3F => self.cart.write16(addr, val),
+            0x84..=0x87 | 0xA1 if self.mars_io(addr) || (addr >> 16 != 0xA1 && self.mars.is_some()) => {
+                self.mars_write(addr, val, 2)
+            }
+            0x88..=0x9F if self.mars.is_some() => {
+                let o = self.mars_rom(addr);
+                self.cart.write16(o, val)
+            }
             0xE0..=0xFF => {
                 let i = (addr & 0xFFFF) as usize;
                 self.ram[i] = (val >> 8) as u8;
@@ -543,6 +667,16 @@ impl Z80Bus for ZView<'_> {
                 match addr {
                     0..=0x3F_FFFF => b.cart.read8(addr),
                     0xE0_0000..=0xFF_FFFF => b.ram[(addr & 0xFFFF) as usize],
+                    0x88_0000..=0x9F_FFFF if b.mars.is_some() => {
+                        let o = b.mars_rom(addr);
+                        b.cart.read8(o)
+                    }
+                    0xA1_5100..=0xA1_53FF if b.mars.is_some() => {
+                        let t = b.z80_time;
+                        b.mars_sync(t);
+                        let (w, _) = b.mars.as_mut().expect("32X").md_read16(addr & !1);
+                        if addr & 1 == 0 { (w >> 8) as u8 } else { w as u8 }
+                    }
                     _ => 0xFF,
                 }
             }
@@ -573,6 +707,12 @@ impl Z80Bus for ZView<'_> {
                     0xC0_0011 | 0xC0_0013 | 0xC0_0015 | 0xC0_0017 => {
                         let t = b.z80_time;
                         b.psg_write(v, t);
+                    }
+                    0xA1_5100..=0xA1_53FF if b.mars.is_some() => {
+                        let t = b.z80_time;
+                        b.mars_sync(t);
+                        let Bus { mars, cart, .. } = b;
+                        mars.as_mut().expect("32X").md_write(cart, addr, v as u16, 1);
                     }
                     _ => {}
                 }

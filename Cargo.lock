@@ -11,7 +11,15 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 [[package]]
 name = "aruan-m68k"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#26d14c7a09388ff544b63d0d1e8fdaa079812585"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22772212a4fbc3c12693221f3f3731dd59b9973f"
+dependencies = [
+ "aruan-snap",
+]
+
+[[package]]
+name = "aruan-sh2"
+version = "0.1.0"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22772212a4fbc3c12693221f3f3731dd59b9973f"
 dependencies = [
  "aruan-snap",
 ]
@@ -19,12 +27,12 @@ dependencies = [
 [[package]]
 name = "aruan-snap"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#26d14c7a09388ff544b63d0d1e8fdaa079812585"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22772212a4fbc3c12693221f3f3731dd59b9973f"
 
 [[package]]
 name = "aruan-z80"
 version = "0.1.0"
-source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#26d14c7a09388ff544b63d0d1e8fdaa079812585"
+source = "git+https://github.com/aruantec/AES_CPS-X?branch=main#22772212a4fbc3c12693221f3f3731dd59b9973f"
 dependencies = [
  "aruan-snap",
 ]
@@ -34,6 +42,7 @@ name = "aruangen"
 version = "0.1.0"
 dependencies = [
  "aruan-m68k",
+ "aruan-sh2",
  "aruan-snap",
  "aruan-z80",
  "flate2",

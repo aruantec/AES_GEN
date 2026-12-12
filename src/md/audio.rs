@@ -1,6 +1,7 @@
 //! Sound output: the YM2612 and the PSG run on the master clock, are
-//! mixed at the YM2612's sample rate (master clock / 1008), DC-blocked,
-//! and resampled to 48 kHz stereo.
+//! mixed at the YM2612's sample rate (master clock / 1008) with an
+//! optional external source (the 32X's PWM), DC-blocked, and resampled
+//! to 48 kHz stereo.
 
 use aruan_snap::{Reader, Writer};
 
@@ -13,6 +14,9 @@ pub const AUDIO_HZ: u32 = 48_000;
 const YM_GAIN: f32 = 20.0;
 /// Output units per PSG unit (a full-volume PSG channel is 8191).
 const PSG_GAIN: f32 = 0.47;
+/// Output units per unit of the external source (a PWM channel at full
+/// swing is 1.0).
+const EXT_GAIN: f32 = 9000.0;
 
 pub struct Audio {
     pub ym: Ym2612,
@@ -30,6 +34,11 @@ pub struct Audio {
     out: Vec<i16>,
     /// Peak absolute sample since the last `take` (diagnostics).
     pub peak: i32,
+    /// External source: level changes (master clock, left, right), in
+    /// time order; each is heard from the first sample at or after it.
+    pub ext_log: Vec<(u64, [f32; 2])>,
+    /// External level now.
+    pub ext_level: [f32; 2],
 }
 
 impl Audio {
@@ -46,6 +55,8 @@ impl Audio {
             dc_y: [0.0; 2],
             out: Vec::with_capacity(4096),
             peak: 0,
+            ext_log: Vec::new(),
+            ext_level: [0.0; 2],
         }
     }
 
@@ -65,12 +76,24 @@ impl Audio {
             }
             let psg = if n > 0 { psg as f32 / n as f32 } else { 0.0 };
             let (l, r) = self.ym.clock();
+            if !self.ext_log.is_empty() {
+                self.apply_ext(self.next_ym);
+            }
             self.next_ym += SAMPLE_MCLK;
             let x = [
-                l as f32 * YM_GAIN + psg * PSG_GAIN,
-                r as f32 * YM_GAIN + psg * PSG_GAIN,
+                l as f32 * YM_GAIN + psg * PSG_GAIN + self.ext_level[0] * EXT_GAIN,
+                r as f32 * YM_GAIN + psg * PSG_GAIN + self.ext_level[1] * EXT_GAIN,
             ];
             self.push(x);
+        }
+    }
+
+    /// Take the external level changes due by master clock `t`.
+    fn apply_ext(&mut self, t: u64) {
+        let n = self.ext_log.iter().take_while(|e| e.0 <= t).count();
+        if n > 0 {
+            self.ext_level = self.ext_log[n - 1].1;
+            self.ext_log.drain(..n);
         }
     }
 

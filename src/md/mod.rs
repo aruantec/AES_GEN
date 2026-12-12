@@ -169,6 +169,7 @@ impl MegaDrive {
             let t = b.cpu_time;
             b.vdp_run(t);
             b.z80_sync(t);
+            b.mars_sync(t);
             b.audio.run_until(t);
         }
         self.frames += 1;

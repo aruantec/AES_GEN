@@ -135,6 +135,9 @@ pub struct Vdp {
     pub out: Vec<u32>,
     pub out_w: usize,
     pub out_h: usize,
+    /// Set bit 24 of picture pixels whose colour code is 0 (the 32X
+    /// composites its picture through them).
+    pub mark_code0: bool,
     /// When the frame being drawn started in interlace mode 2.
     frame_im2: bool,
     rgb: [[u32; 3]; 512],
@@ -195,6 +198,7 @@ impl Vdp {
             row_w: [256; MAX_H],
             out: vec![0; 256 * 224],
             out_w: 256,
+            mark_code0: false,
             out_h: 224,
             frame_im2: false,
             rgb,
@@ -837,7 +841,8 @@ impl Vdp {
                 li += 1;
             }
             let c9 = ((c >> 1) & 7) | ((c >> 2) & 0x38) | ((c >> 3) & 0x1C0);
-            self.fb[base + x] = self.rgb[c9 as usize][(p >> 6).min(2) as usize];
+            let clear = (self.mark_code0 && p & 15 == 0) as u32;
+            self.fb[base + x] = self.rgb[c9 as usize][(p >> 6).min(2) as usize] | clear << 24;
         }
         log.clear();
         self.cram_log = log;

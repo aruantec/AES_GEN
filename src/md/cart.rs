@@ -190,7 +190,7 @@ pub struct Cart {
     /// The image, padded to a power of two by repeating it (address
     /// lines the board leaves undecoded mirror the chips).
     pub rom: Vec<u8>,
-    rom_mask: usize,
+    pub(crate) rom_mask: usize,
     /// The image's real size.
     pub rom_len: usize,
     pub header: Header,
@@ -211,12 +211,13 @@ pub struct Cart {
 pub const ROM_WINDOW: usize = 0x40_0000;
 
 impl Cart {
-    /// Load an image file (.md / .gen / .bin / .smd) or a zip holding one.
+    /// Load an image file (.md / .gen / .bin / .smd / .32x) or a zip
+    /// holding one.
     pub fn load(path: &Path) -> Result<Cart, String> {
         let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let is_zip = crate::archive::is_zip(&raw);
         let data = if is_zip {
-            crate::archive::first_image(&raw, &[".md", ".gen", ".bin", ".smd", ".sg"])?
+            crate::archive::first_image(&raw, &[".md", ".gen", ".bin", ".smd", ".sg", ".32x"])?
         } else {
             raw
         };
