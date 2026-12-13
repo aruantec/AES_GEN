@@ -1,6 +1,6 @@
 # AruanGEN
 
-AES Oxide - Sega console emulator cores in Rust: Mega Drive / Genesis, 32X and Dreamcast
+AES Oxide - Sega console emulator cores in Rust: Mega Drive / Genesis, 32X, Saturn and Dreamcast
 
 A standalone library crate. The host loads a game image, drives
 `run_frame`, pulls the picture and stereo audio, and feeds controller
@@ -321,3 +321,33 @@ Known gaps:
 ## License
 
 MIT. No ROMs are included.
+
+## Saturn
+
+`aruangen::saturn::Saturn` — **no BIOS is needed** (region-free built-in
+start-up with the BIOS service calls and the backup library; Sega's boot
+ROM can be supplied instead).
+
+- **CPUs**: two SH-2s (SH7604 with cache and on-chip modules, from
+  `aruan-sh2`) at 26.8 / 28.6 MHz, the SCSP's 68000 (`aruan-m68k`).
+- **SCU**: interrupt controller, timers, three DMA levels (direct /
+  indirect), the DSP.
+- **VDP1**: the whole command set (sprites, polygons, lines, clipping,
+  colour modes, Gouraud, colour calculation, mesh, 8-bit modes, double
+  interlace), frame change / erase, drawing-time model.
+- **VDP2**: NBG0-3 (cells and bitmaps, scroll, zoom, line / vertical
+  cell scroll), RBG0 / RBG1 rotation with coefficient tables, windows,
+  priority, colour calculation, shadow, colour offset, line colour /
+  back screen, mosaic, sprite types, interlace.
+- **SCSP**: 32 slots (PCM, FM over the sound stack, EG, LFO), timers,
+  interrupts, DMA, CD audio input (the effect DSP is not run).
+- **SMPC**: INTBACK (pads, RTC), CPU / sound / clock control.
+- **CD block**: the documented command set, filters and partitions,
+  file system, CD-DA.
+- **Discs**: `.cue` (BIN / ISO data, BIN / WAV / MP3 / FLAC audio),
+  `.ccd` + `.img`, `.mds` + `.mdf`, `.iso`, `.bin`, `.7z` / `.zip`.
+- **GPU renderer** (feature `host-gpu`): VDP1 primitives and VDP2
+  compositing on wgpu at 1-4x internal resolution, identical to the
+  software renderer at 1x.
+- Savestates (with the picture on screen), backup RAM, debug reports and
+  views. Early: not every game boots yet (see AGENTS.md).

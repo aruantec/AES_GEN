@@ -1,0 +1,14 @@
+[package]
+name = "aruangen-sh2"
+version = "0.1.0"
+edition = "2024"
+description = "Hitachi SH-2 (SH7604) interpreter and x86-64 recompiler with the chip's cache and on-chip modules, written from the SH-1/SH-2 programming manual and the SH7604 hardware manual"
+license = "MIT"
+
+[dependencies]
+aruan-snap = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
+
+[dev-dependencies]
+# The reference the interpreter is checked against, instruction for
+# instruction and clock for clock.
+aruan-sh2 = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }

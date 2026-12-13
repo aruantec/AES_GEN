@@ -2,11 +2,11 @@
 name = "aruangen"
 version = "0.1.0"
 edition = "2024"
-description = "Sega console emulator cores (Mega Drive / Genesis, 32X) — standalone library, written from public hardware documentation"
+description = "Sega console emulator cores (Mega Drive / Genesis, 32X, Saturn, Dreamcast) — standalone library, written from public hardware documentation"
 license = "MIT"
 
 [workspace]
-members = ["cpu/sh4", "cpu/arm7"]
+members = ["cpu/sh4", "cpu/arm7", "cpu/sh2"]
 
 [dependencies]
 # The 68000, Z80 and SH-2 cores (and their savestate serializer) come from
@@ -18,7 +18,13 @@ aruan-sh2 = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
 aruan-snap = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }
 aruangen-sh4 = { path = "cpu/sh4" }
 aruangen-arm7 = { path = "cpu/arm7" }
+aruangen-sh2 = { path = "cpu/sh2" }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# Saturn CD images: audio tracks stored as MP3 / FLAC / WAV, and images
+# packed in 7z archives. Same versions as AES, so the front end links one
+# copy.
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "flac", "wav", "pcm"] }
+sevenz-rust2 = "0.24.1"
 # The Dreamcast's host-GPU renderer (`dc::pvr::gpu`). Same wgpu as AES, so
 # the front end links one copy.
 wgpu = { version = "30.0.1", optional = true }
