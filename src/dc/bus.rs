@@ -110,7 +110,7 @@ impl FbRange {
 
 /// A finished GPU render's internal-resolution picture, for the video
 /// output: (frame buffer address, native width, height, scale, pixels).
-pub type HiRes = (u32, usize, usize, u32, Vec<u32>);
+pub type HiRes = (u32, usize, usize, u32, crate::Picture);
 
 /// The VRAM bytes a render to `fb` of a w x h picture can store to
 /// (the whole of VRAM when it wraps or leaves its bank).
@@ -378,10 +378,14 @@ impl Sys {
             let Some(g) = &mut self.gpu else {
                 return 0;
             };
-            match g.finish() {
+            match g.finish_picture() {
                 Some(o) => {
                     let wait = g.wait_ns;
-                    self.fb_done.push((fb.sof, o.w, o.h, o.k, o.hi));
+                    let pic = match o.direct {
+                        Some(frame) => crate::Picture::Gpu(frame),
+                        None => crate::Picture::Cpu(std::sync::Arc::new(o.hi)),
+                    };
+                    self.fb_done.push((fb.sof, o.w, o.h, o.k, pic));
                     self.fb_hold(fb, o.native, o.w, o.h);
                     return wait;
                 }

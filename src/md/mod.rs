@@ -159,6 +159,16 @@ impl MegaDrive {
             let target = b.vdp.next_event();
             while b.cpu_time < target {
                 self.cpu.irq_level = b.vdp.irq_level();
+                if matches!(self.cpu.pc, 0x298 | 0x344)
+                    && self.cpu.irq_level <= self.cpu.int_mask()
+                    && let Some(cd) = &mut b.cd
+                {
+                    if self.cpu.pc == 0x298 {
+                        cd.read_pads(&mut b.ram, &b.io);
+                    } else {
+                        cd.exchange(&mut b.ram);
+                    }
+                }
                 b.begin_instruction();
                 let c = self.cpu.step(b);
                 b.cpu_time += c as u64 * 7 + b.stall;
@@ -170,6 +180,7 @@ impl MegaDrive {
             b.vdp_run(t);
             b.z80_sync(t);
             b.mars_sync(t);
+            if let Some(cd) = &mut b.cd { cd.run(t); }
             b.audio.run_until(t);
         }
         self.frames += 1;
@@ -226,7 +237,7 @@ impl MegaDrive {
 
     pub fn save_state(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.buf.extend_from_slice(STATE_MAGIC);
+        w.buf.extend_from_slice(if self.bus.cd.is_some() { b"AGCDST01" } else { STATE_MAGIC });
         w.u64(self.frames);
         w.u8(self.region as u8);
         self.cpu.save(&mut w);
@@ -236,7 +247,7 @@ impl MegaDrive {
 
     /// Load a state; on a malformed one the machine is left as it was.
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
-        if data.len() < 8 || &data[..8] != STATE_MAGIC {
+        if data.len() < 8 || &data[..8] != if self.bus.cd.is_some() { b"AGCDST01" } else { STATE_MAGIC } {
             return Err("not a Mega Drive savestate".into());
         }
         let backup = self.save_state();

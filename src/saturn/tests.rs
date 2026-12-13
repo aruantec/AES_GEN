@@ -20,6 +20,54 @@ fn harrier_master_has_extra_draw_time_without_advancing_the_bus() {
     }
 }
 
+#[test]
+fn panzer_master_time_requires_manual_swap_and_auto_draw() {
+    let path = tiny_disc(&counting_program());
+    for (id, fbcr, ptmr, expected) in [
+        ("MK-81022", 3, 2, 14400),
+        ("MK-81022", 0, 2, 9600),
+        ("MK-81022", 3, 1, 9600),
+        ("MK-81009", 3, 2, 19200),
+        ("MK-81009", 2, 2, 9600),
+        ("MK-81307", 3, 2, 9600),
+    ] {
+        let mut s = Saturn::load(&path).unwrap();
+        s.product = id.into();
+        s.slave_on = true;
+        s.bus.vdp1.write16(0x100002, fbcr);
+        s.bus.vdp1.write16(0x100004, ptmr);
+        let start = s.bus.now;
+        let before = s.stats.master_clocks + s.stats.master_idle;
+        s.run_clocks(9600);
+        assert_eq!(s.bus.now - start, 9600);
+        let used = s.stats.master_clocks + s.stats.master_idle - before;
+        assert!(used.abs_diff(expected) < 96, "{id} ran {used} clocks");
+    }
+}
+
+#[test]
+#[ignore]
+fn panzer_combat_swap_cadence() {
+    let mut sat = Saturn::load(&real_game().expect("set AES_SAT_GAME")).unwrap();
+    let expected = match sat.product() {
+        "MK-81009" => 20,
+        "MK-81022" => 30,
+        _ => panic!("expected Panzer Dragoon or Zwei"),
+    };
+    let state = std::env::var_os("AES_PANZER_STATE").expect("raw stage one state");
+    sat.load_state(&std::fs::read(state).unwrap()).unwrap();
+    for _ in 0..5 {
+        let mut swaps = 0;
+        for _ in 0..60 {
+            let buffer = sat.bus.vdp1.draw_buffer();
+            sat.run_frame();
+            sat.take_audio();
+            swaps += usize::from(buffer != sat.bus.vdp1.draw_buffer());
+        }
+        assert!(swaps.abs_diff(expected) <= 1, "{swaps} swaps in 60 fields");
+    }
+}
+
 // A reset followed by a self-branch in the GS-9108 driver waits
 // forever without a new reset pulse. A normal idle loop must stay put.
 #[test]
@@ -267,7 +315,7 @@ fn savestates_carry_the_picture() {
     let p = tiny_disc(&counting_program());
     let mut a = Saturn::load(&p).unwrap();
     a.run_frame();
-    a.shown = Some((std::sync::Arc::new(vec![0x123456; 320 * 224]), 320, 224));
+    a.shown = Some((crate::Picture::Cpu(std::sync::Arc::new(vec![0x123456; 320 * 224])), 320, 224));
     let st = a.save_state();
     let mut b = Saturn::load(&p).unwrap();
     b.load_state(&st).unwrap();

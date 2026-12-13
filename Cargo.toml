@@ -9,6 +9,7 @@ license = "MIT"
 members = ["cpu/sh4", "cpu/arm7", "cpu/sh2"]
 
 [dependencies]
+chd = "0.4.0"
 # The 68000, Z80 and SH-2 cores (and their savestate serializer) come from
 # AruanCPSX. A `paths` override in ~/.cargo/config.toml can build a
 # local AruanCPSX checkout instead.

@@ -81,20 +81,26 @@ pub fn core() -> Result<Arc<Core>, String> {
 
 impl Core {
     fn new() -> Result<Core, String> {
-        let inst =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU adapter: {e}"))?;
+        let shared = crate::present::host();
+        let adapter = if let Some((a, ..)) = shared {
+            a.clone()
+        } else {
+            let inst =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+            let adapter = block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+            .map_err(|e| format!("no GPU adapter: {e}"))?;
+            adapter
+        };
         let info = adapter.get_info();
         if info.device_type == wgpu::DeviceType::Cpu
             && std::env::var_os("AES_SAT_GPU_ALLOW_CPU").is_none()
         {
             return Err(format!("only a software adapter ({})", info.name));
         }
-        let limits = adapter.limits();
+        let limits = shared.map_or_else(|| adapter.limits(), |(_, d, _)| d.limits());
         let mut want = wgpu::Limits::default();
         want.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(1 << 30);
         want.max_buffer_size = limits.max_buffer_size.min(1 << 30);
@@ -105,34 +111,40 @@ impl Core {
         if want.max_storage_buffers_per_shader_stage < 7 {
             return Err("the GPU binds fewer than 7 storage buffers".into());
         }
-        let cache_dir = CACHE_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let cache_dir = CACHE_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone().filter(|_| shared.is_none());
         let feats =
             if cache_dir.is_some() && adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
                 wgpu::Features::PIPELINE_CACHE
             } else {
                 wgpu::Features::empty()
             };
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("saturn"),
-            required_features: feats,
-            required_limits: want,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("GPU device: {e}"))?;
+        let (device, queue) = if let Some((_, d, q)) = shared {
+            (d.clone(), q.clone())
+        } else {
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("saturn"),
+                required_features: feats,
+                required_limits: want,
+                ..Default::default()
+            }))
+            .map_err(|e| format!("GPU device: {e}"))?
+        };
         let error: Arc<Mutex<Option<String>>> = Arc::default();
         let e2 = error.clone();
-        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
-            let mut g = e2.lock().unwrap_or_else(|p| p.into_inner());
-            if g.is_none() {
-                let mut msg = e.to_string();
-                let mut src = std::error::Error::source(&e);
-                while let Some(s) = src {
-                    msg += &format!(": {s}");
-                    src = s.source();
+        if shared.is_none() {
+            device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+                let mut g = e2.lock().unwrap_or_else(|p| p.into_inner());
+                if g.is_none() {
+                    let mut msg = e.to_string();
+                    let mut src = std::error::Error::source(&e);
+                    while let Some(s) = src {
+                        msg += &format!(": {s}");
+                        src = s.source();
+                    }
+                    *g = Some(msg.chars().take(3000).collect());
                 }
-                *g = Some(msg.chars().take(3000).collect());
-            }
-        }));
+            }));
+        }
         let t0 = std::time::Instant::now();
         let cache_path = cache_dir
             .as_ref()
@@ -337,6 +349,10 @@ fn build(core: &Core, mut w: Work, mapped: Arc<AtomicBool>) -> Done {
         core, b2, &j.lines, &j.vram, &j.cram, &j.pal, sprite, j.width, j.height, w.k, &mut enc,
     );
     core.queue.submit([enc.finish()]);
+    if w.bufs.vdp2.direct.is_some() {
+        mapped.store(true, Ordering::Release);
+        return Done { bufs: w.bufs, bytes };
+    }
     let rb = &w.bufs.vdp2.readback.as_ref().unwrap().buf;
     rb.slice(..bytes).map_async(wgpu::MapMode::Read, move |_| {
         mapped.store(true, Ordering::Release);
@@ -502,12 +518,21 @@ impl Renderer {
     /// (k * width) x (k * height). `None` when nothing is in flight or the
     /// device failed.
     pub fn finish(&mut self) -> Option<(Arc<Vec<u32>>, usize, usize)> {
+        self.finish_picture().map(|(p, w, h)| (p.clone(), w, h))
+    }
+
+    pub(super) fn finish_picture(&mut self) -> Option<(crate::Picture, usize, usize)> {
         let (w, h, k) = self.pending.take()?;
         let t = std::time::Instant::now();
         if !self.take_back(true) {
             return None;
         }
-        let done = self.back.take().unwrap();
+        let mut done = self.back.take().unwrap();
+        if let Some(frame) = done.bufs.vdp2.direct.take() {
+            self.bufs = Some(done.bufs);
+            self.wait_ns = t.elapsed().as_nanos() as u64;
+            return Some((crate::Picture::Gpu(frame), w * k as usize, h * k as usize));
+        }
         let _ = self.core.device.poll(wgpu::PollType::wait_indefinitely());
         let (ow, oh) = (w * k as usize, h * k as usize);
         let mut out = vec![0u32; ow * oh];
@@ -528,7 +553,7 @@ impl Renderer {
         if failed {
             return None;
         }
-        Some((Arc::new(out), ow, oh))
+        Some((crate::Picture::Cpu(Arc::new(out)), ow, oh))
     }
 
     /// The device error that disabled the renderer, if any.

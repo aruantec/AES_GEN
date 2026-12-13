@@ -134,7 +134,7 @@ pub struct Dreamcast {
     scale: u32,
     /// Recent GPU renders at internal resolution: (frame buffer address,
     /// native width, height, scale, pixels).
-    hires: Vec<(u32, usize, usize, u32, std::sync::Arc<Vec<u32>>)>,
+    hires: Vec<bus::HiRes>,
     /// The hi-res render `framebuffer` shows (its frame buffer address
     /// in `hires`, and the size shown), when the scan-out is one.
     shown: Option<(u32, usize, usize)>,
@@ -366,6 +366,14 @@ impl Dreamcast {
         let (sof, w, h) = self.shown?;
         let x = self.hires.iter().find(|x| x.0 == sof)?;
         Some((x.4.clone(), w, h))
+    }
+
+    #[cfg(feature = "host-gpu")]
+    pub fn display_buffer(&self) -> Option<(std::sync::Arc<wgpu::Buffer>, usize, usize)> {
+        let (sof, w, h) = self.shown?;
+        let x = self.hires.iter().find(|x| x.0 == sof)?;
+        let crate::Picture::Gpu(frame) = &x.4 else { return None };
+        Some((frame.buffer.clone(), w, h))
     }
 
     /// How the GPU renderer's picture reaches `framebuffer`. Off (the
@@ -779,7 +787,7 @@ impl Dreamcast {
         for (sof, w, h, k, hi) in std::mem::take(&mut self.sys.fb_done) {
             self.drop_hires(sof);
             self.newest = Some(sof);
-            self.hires.push((sof, w, h, k, std::sync::Arc::new(hi)));
+            self.hires.push((sof, w, h, k, hi));
             if self.hires.len() > 3 {
                 let old = self.hires.remove(0);
                 self.recycle(old.4);
@@ -802,7 +810,12 @@ impl Dreamcast {
     /// fresh pages at 4x, 5-7 ms of page faults per frame (Marvel vs.
     /// Capcom 2 renders to one frame buffer, so the picture it replaces
     /// is always the one still being presented).
-    fn recycle(&mut self, px: std::sync::Arc<Vec<u32>>) {
+    fn recycle(&mut self, pic: crate::Picture) {
+        let px = match pic {
+            crate::Picture::Cpu(px) => px,
+            #[cfg(feature = "host-gpu")]
+            crate::Picture::Gpu(_) => return,
+        };
         self.retired.push(px);
         self.reclaim();
     }

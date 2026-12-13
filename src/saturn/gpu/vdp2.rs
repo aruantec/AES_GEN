@@ -243,6 +243,8 @@ pub struct Bufs {
     lines: Option<Slot>,
     spr: Option<Slot>,
     pub(super) out: Option<Slot>,
+    pool: crate::present::Pool,
+    pub(super) direct: Option<crate::present::Frame>,
     pub(super) readback: Option<Slot>,
     words: Vec<u32>,
 }
@@ -339,13 +341,6 @@ pub fn encode(
         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         "vdp2 out",
     );
-    ensure(
-        dev,
-        &mut b.readback,
-        bytes,
-        wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        "vdp2 readback",
-    );
     fn sl(s: &Option<Slot>) -> wgpu::BindingResource<'_> {
         s.as_ref().unwrap().buf.as_entire_binding()
     }
@@ -395,6 +390,17 @@ pub fn encode(
         pass.set_bind_group(0, &bind, &[]);
         pass.dispatch_workgroups((width * k).div_ceil(8), (height * k).div_ceil(8), 1);
     }
+    b.direct = b.pool.copy(enc, &b.out.as_ref().unwrap().buf, 0, bytes);
+    if b.direct.is_some() {
+        return bytes;
+    }
+    ensure(
+        dev,
+        &mut b.readback,
+        bytes,
+        wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        "vdp2 readback",
+    );
     enc.copy_buffer_to_buffer(
         &b.out.as_ref().unwrap().buf,
         0,

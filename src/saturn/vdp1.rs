@@ -404,6 +404,10 @@ impl Vdp1 {
         self.draw_fb
     }
 
+    pub(super) fn draws_on_manual_swap(&self) -> bool {
+        self.fbcr & 3 == 3 && self.ptmr == 2
+    }
+
     pub fn display(&self) -> Display<'_> {
         let (w, _) = self.geometry();
         Display {

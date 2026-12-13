@@ -127,7 +127,7 @@ pub struct Saturn {
     submitted: bool,
     /// The picture shown when the GPU draws (or the one a savestate
     /// carried, until the next frame).
-    shown: Option<(std::sync::Arc<Vec<u32>>, usize, usize)>,
+    shown: Option<(crate::Picture, usize, usize)>,
     profiling: bool,
     prof: Profile,
 }
@@ -450,7 +450,13 @@ impl Saturn {
 
     /// The picture as a shared buffer when the GPU drew it (no copy).
     pub fn framebuffer_shared(&self) -> Option<(std::sync::Arc<Vec<u32>>, usize, usize)> {
-        self.shown.clone()
+        self.shown.as_ref().map(|(p, w, h)| (std::sync::Arc::clone(p), *w, *h))
+    }
+
+    #[cfg(feature = "host-gpu")]
+    pub fn display_buffer(&self) -> Option<(std::sync::Arc<wgpu::Buffer>, usize, usize)> {
+        let (crate::Picture::Gpu(frame), w, h) = self.shown.as_ref()? else { return None };
+        Some((frame.buffer.clone(), *w, *h))
     }
 
     /// Draw on the host GPU (opened at the next frame; no adapter or a
@@ -523,7 +529,7 @@ impl Saturn {
     fn collect(&mut self) {
         let Some(g) = self.gpu.as_mut() else { return };
         self.submitted = false;
-        match g.finish() {
+        match g.finish_picture() {
             Some(p) => self.shown = Some(p),
             None => {
                 self.gpu_note = g.error().unwrap_or_else(|| "GPU render failed".into());
@@ -710,10 +716,24 @@ impl Saturn {
         // unchanged: advancing the master too soon stalls CD startup.
         let streaming = self.product == "GS-9108"
             && self.bus.wram_h[0x6340..0x6348] == [0, 0, 0, 15, 0, 0, 0, 15];
+        // The shooters miss manual swaps under load. Give the master
+        // time to submit the next list; the game still decides when to
+        // swap (three fields in Panzer Dragoon, two in Zwei).
+        let master_half_steps = if streaming {
+            8
+        } else if self.slave_on && self.bus.vdp1.draws_on_manual_swap() {
+            match self.product.as_str() {
+                "MK-81009" => 4,
+                "MK-81022" => 3,
+                _ => 2,
+            }
+        } else {
+            2
+        };
         let mut left = clocks as i64;
         while left > 0 {
             let step = left.min(SLICE);
-            let master = if streaming { step * 4 } else { step };
+            let master = step * master_half_steps / 2;
             self.timed(|p| &mut p.master_ns, |m| m.turn(0, master));
             if self.slave_on {
                 self.timed(|p| &mut p.slave_ns, |m| m.turn(1, step));
@@ -973,7 +993,7 @@ impl Saturn {
         let px = r.u32s()?;
         self.bus.vdp2.refresh_palette();
         self.submitted = false;
-        self.shown = (px.len() == pw * ph && pw > 0).then(|| (std::sync::Arc::new(px), pw, ph));
+        self.shown = (px.len() == pw * ph && pw > 0).then(|| (crate::Picture::Cpu(std::sync::Arc::new(px)), pw, ph));
         Ok(())
     }
 

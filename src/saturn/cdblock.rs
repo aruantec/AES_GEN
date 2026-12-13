@@ -1748,6 +1748,15 @@ impl CdBlock {
             return self.ok();
         }
         self.file_read = false;
+        // A data-only image may lack the music track requested by the game.
+        // Clamping its start to the last data track feeds unrelated sectors
+        // into the next transfer (Panzer Dragoon's opening movie).
+        let track = (sp >> 8) as u8;
+        if kind(sp) == 2 && track != 0 && !self.tracks().iter().any(|t| t.number == track) {
+            self.enter_pause();
+            self.hirq |= PEND;
+            return self.busy();
+        }
         let mut changed = false;
         if sp != ALL24 {
             self.play_start = self.start_pos(sp);
@@ -2939,6 +2948,26 @@ mod tests {
         assert_eq!((s[1], s[3]), (2, 3));
         // A file outside the held range: REJECT.
         assert_eq!(cmd(&mut cd, [0x7300, 0, 0x0000, 2])[0] >> 8, 0xFF);
+    }
+
+    #[test]
+    fn missing_audio_track_does_not_feed_data_into_the_next_movie() {
+        let mut disc = Mock::new();
+        disc.tracks.truncate(1);
+        let mut cd = CdBlock::new();
+        cd.insert(Box::new(disc));
+        cmd(&mut cd, [0x3000, 0, 0, 0]);
+        cd.write16(HIRQ, !PEND);
+        cmd(&mut cd, [0x1000, 0x0200, 0, 0x0200]);
+        cd.run(44_100);
+        assert_eq!(cd.used, 0);
+        assert_eq!(cd.status(), ST_PAUSE);
+        assert_ne!(cd.hirq() & PEND, 0);
+        cd.write16(HIRQ, !PEND);
+        cmd(&mut cd, [0x1080, 180, 0x0080, 3]);
+        run_until(&mut cd, PEND, 44_100);
+        assert_eq!(cd.parts[0].len(), 3);
+        assert_eq!(cd.parts[0][0].fad, 180);
     }
 
     #[test]

@@ -58,6 +58,7 @@ pub struct Bus {
     last_fetch: u16,
     ym_busy_until: u64,
     /// The 32X, when attached.
+    pub(crate) cd: Option<Box<crate::scd::Unit>>,
     pub mars: Option<Box<Adapter>>,
 }
 
@@ -82,6 +83,7 @@ impl Bus {
             stall: 0,
             last_fetch: 0,
             ym_busy_until: 0,
+            cd: None,
             mars: None,
         }
     }
@@ -105,14 +107,14 @@ impl Bus {
 
     /// Run the VDP up to `t` (bus DMA reads through the 68000 map).
     pub fn vdp_run(&mut self, t: u64) {
-        let Bus { vdp, cart, ram, .. } = self;
-        vdp.run_until(t, &mut |a| dma_read(cart, ram, a));
+        let Bus { vdp, cart, ram, cd, .. } = self;
+        vdp.run_until(t, &mut |a| dma_read(cart, ram, cd, a));
     }
 
     /// Run the VDP while `busy` holds; returns the time reached.
     fn vdp_wait(&mut self, busy: fn(&Vdp) -> bool) -> u64 {
-        let Bus { vdp, cart, ram, .. } = self;
-        vdp.run_while(&mut |a| dma_read(cart, ram, a), busy)
+        let Bus { vdp, cart, ram, cd, .. } = self;
+        vdp.run_while(&mut |a| dma_read(cart, ram, cd, a), busy)
     }
 
     /// Bring the Z80 up to master clock `t`.
@@ -169,6 +171,13 @@ impl Bus {
     fn set_busreq(&mut self, on: bool) {
         let t = self.now();
         self.z80_sync(t);
+        // CD startup code can poll both edges of BUSACK. Allow the Z80
+        // to complete an instruction before reporting the bus grant.
+        if on && let Some(cd) = &mut self.cd
+            && (!self.z80_busreq || t > cd.z80_grant + 360)
+        {
+            cd.z80_grant = t + 24 * 15;
+        }
         self.z80_busreq = on;
     }
 
@@ -222,13 +231,16 @@ impl Bus {
         match addr & 0xFFFF {
             0x0000..=0x001F => {
                 let t = self.now();
-                self.io.read(addr & 0x1F, t)
+                let v = self.io.read(addr & 0x1F, t);
+                if self.cd.is_some() && addr & 0x1e == 0 { v & !0x20 } else { v }
             }
             0x1100 | 0x1101 => {
                 // Bus grant: 0 = the 68000 owns the Z80 bus.
                 let t = self.now();
                 self.z80_sync(t);
-                let granted = self.z80_busreq;
+                // The CD boot sequence leaves the Z80 in reset. It cannot
+                // assert BUSACK until software releases RESET.
+                let granted = self.z80_busreq && self.cd.as_ref().is_none_or(|cd| self.now() >= cd.z80_grant);
                 let open = (self.last_fetch >> 8) as u8;
                 if addr & 1 == 0 {
                     (open & 0xFE) | (!granted as u8)
@@ -396,6 +408,7 @@ impl Bus {
     }
 
     pub fn save(&self, w: &mut Writer) {
+        if let Some(cd) = &self.cd { cd.save(w); }
         w.bytes(&self.ram);
         w.bytes(&self.zram);
         self.vdp.save(w);
@@ -413,6 +426,7 @@ impl Bus {
     }
 
     pub fn load(&mut self, r: &mut Reader) -> Result<(), String> {
+        if let Some(cd) = &mut self.cd { cd.load(r)?; }
         r.bytes_into(&mut self.ram)?;
         r.bytes_into(&mut self.zram)?;
         self.vdp.load(r)?;
@@ -437,7 +451,7 @@ impl Bus {
     fn program_word(&self, addr: u32) -> Option<u16> {
         let plain = self.cart.sram.is_none() && self.cart.eeprom.is_none();
         if addr < 0x40_0000 && plain {
-            if addr < 0x100 && self.mars.is_some() {
+            if (addr < 0x100 && self.mars.is_some()) || (self.cd.is_some() && crate::scd::Unit::maps(addr)) {
                 return None;
             }
             Some(self.cart.peek16(addr))
@@ -453,8 +467,16 @@ impl Bus {
 }
 
 /// A word of 68000 memory for bus DMA.
-fn dma_read(cart: &mut Cart, ram: &[u8], a: u32) -> u16 {
+fn dma_read(cart: &mut Cart, ram: &[u8], cd: &mut Option<Box<crate::scd::Unit>>, a: u32) -> u16 {
     let a = a & 0xFF_FFFE;
+    if let Some(cd) = cd.as_mut().filter(|_| crate::scd::Unit::maps(a)) {
+        // The VDP samples Word RAM one bus cycle late. The DMA
+        // counter wraps within its current 128 KiB source window.
+        let a = if (0x20_0000..0x24_0000).contains(&a) {
+            (a & 0xfe_0000) | (a.wrapping_sub(2) & 0x1_ffff)
+        } else { a };
+        return u16::from_be_bytes([cd.read(a), cd.read(a+1)]);
+    }
     match a {
         0..=0x3F_FFFF => cart.read16(a),
         0xE0_0000..=0xFF_FFFF => {
@@ -468,6 +490,10 @@ fn dma_read(cart: &mut Cart, ram: &[u8], a: u32) -> u16 {
 impl M68kBus for Bus {
     #[inline]
     fn read8(&mut self, addr: u32) -> u8 {
+        if let Some(cd) = self.cd.as_mut().filter(|_| crate::scd::Unit::maps(addr)) {
+            cd.run(self.inst_start + self.acc_cycles as u64 * 7 + self.stall);
+            return cd.read(addr);
+        }
         match addr >> 16 {
             0x00 if addr < 0x100 && self.mars_vectors() => {
                 let w = self.mars_vector16(addr);
@@ -505,6 +531,10 @@ impl M68kBus for Bus {
 
     #[inline]
     fn read16(&mut self, addr: u32) -> u16 {
+        if let Some(cd) = self.cd.as_mut().filter(|_| crate::scd::Unit::maps(addr)) {
+            cd.run(self.inst_start + self.acc_cycles as u64 * 7 + self.stall);
+            return u16::from_be_bytes([cd.read(addr), cd.read(addr+1)]);
+        }
         match addr >> 16 {
             0x00 if addr < 0x100 && self.mars_vectors() => self.mars_vector16(addr),
             0x00..=0x3F => self.cart.read16(addr),
@@ -543,6 +573,10 @@ impl M68kBus for Bus {
 
     #[inline]
     fn write8(&mut self, addr: u32, val: u8) {
+        if let Some(cd) = self.cd.as_mut().filter(|_| crate::scd::Unit::maps(addr)) {
+            cd.run(self.inst_start + self.acc_cycles as u64 * 7 + self.stall);
+            cd.write(addr, val); return;
+        }
         match addr >> 16 {
             0x00 if addr < 0x100 && self.mars_vectors() => self.mars_vector_write(addr, val as u16, 1),
             0x00..=0x3F => self.cart.write8(addr, val),
@@ -573,6 +607,10 @@ impl M68kBus for Bus {
 
     #[inline]
     fn write16(&mut self, addr: u32, val: u16) {
+        if let Some(cd) = self.cd.as_mut().filter(|_| crate::scd::Unit::maps(addr)) {
+            cd.run(self.inst_start + self.acc_cycles as u64 * 7 + self.stall);
+            cd.write(addr, (val >> 8) as u8); if addr != 0xa1200e { cd.write(addr+1, val as u8); } return;
+        }
         match addr >> 16 {
             0x00 if addr < 0x100 && self.mars_vectors() => self.mars_vector_write(addr, val, 2),
             0x00..=0x3F => self.cart.write16(addr, val),

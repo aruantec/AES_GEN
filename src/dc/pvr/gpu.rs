@@ -100,20 +100,26 @@ pub fn forced_software() -> bool {
 
 impl Core {
     fn new() -> Result<Core, String> {
-        let inst =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU adapter: {e}"))?;
+        let shared = crate::present::host();
+        let adapter = if let Some((a, ..)) = shared {
+            a.clone()
+        } else {
+            let inst =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+            let adapter = block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+            .map_err(|e| format!("no GPU adapter: {e}"))?;
+            adapter
+        };
         let info = adapter.get_info();
         if info.device_type == wgpu::DeviceType::Cpu
             && std::env::var_os("AES_DC_GPU_ALLOW_CPU").is_none()
         {
             return Err(format!("only a software adapter ({})", info.name));
         }
-        let limits = adapter.limits();
+        let limits = shared.map_or_else(|| adapter.limits(), |(_, d, _)| d.limits());
         let mut want = wgpu::Limits::default();
         want.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(1 << 30);
         want.max_buffer_size = limits.max_buffer_size.min(1 << 30);
@@ -124,38 +130,44 @@ impl Core {
         if want.max_storage_buffers_per_shader_stage < 8 {
             return Err("the GPU binds fewer than 8 storage buffers".into());
         }
-        let cache_dir = CACHE_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let cache_dir = CACHE_DIR.lock().unwrap_or_else(|p| p.into_inner()).clone().filter(|_| shared.is_none());
         let feats =
             if cache_dir.is_some() && adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
                 wgpu::Features::PIPELINE_CACHE
             } else {
                 wgpu::Features::empty()
             };
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("dc pvr"),
-            required_features: feats,
-            required_limits: want,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("GPU device: {e}"))?;
+        let (device, queue) = if let Some((_, d, q)) = shared {
+            (d.clone(), q.clone())
+        } else {
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("dc pvr"),
+                required_features: feats,
+                required_limits: want,
+                ..Default::default()
+            }))
+            .map_err(|e| format!("GPU device: {e}"))?
+        };
         let error: Arc<Mutex<Option<String>>> = Arc::default();
         let e2 = error.clone();
-        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
-            let mut g = e2.lock().unwrap_or_else(|p| p.into_inner());
-            if g.is_none() {
-                *g = Some(
-                    e.to_string()
-                        + &format!(" ({e:?})")
-                            .chars()
-                            .rev()
-                            .take(600)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                            .collect::<String>(),
-                );
-            }
-        }));
+        if shared.is_none() {
+            device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+                let mut g = e2.lock().unwrap_or_else(|p| p.into_inner());
+                if g.is_none() {
+                    *g = Some(
+                        e.to_string()
+                            + &format!(" ({e:?})")
+                                .chars()
+                                .rev()
+                                .take(600)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect::<String>(),
+                    );
+                }
+            }));
+        }
         let t0 = std::time::Instant::now();
         let cache_path = cache_dir
             .as_ref()
@@ -306,6 +318,7 @@ pub struct Gpu {
 
 /// A finished render.
 pub struct Output {
+    pub(crate) direct: Option<crate::present::Frame>,
     /// Native-size picture (ARGB).
     pub native: Vec<u32>,
     pub w: usize,
@@ -385,6 +398,8 @@ fn bin(
 /// The buffers of one render; they live across renders and only grow.
 #[derive(Default)]
 struct Stage {
+    pool: crate::present::Pool,
+    direct: Option<crate::present::Frame>,
     params: Option<Slot>,
     tris: Option<Slot>,
     tiles: Option<Slot>,
@@ -587,7 +602,6 @@ fn build(job: Job) -> Stage {
     let rb = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
     ensure(dev, &mut st.hi, hi_bytes, src, "hi");
     ensure(dev, &mut st.native, nat_bytes, src, "native");
-    ensure(dev, &mut st.rb_hi, hi_bytes, rb, "hi rb");
     ensure(dev, &mut st.rb_native, nat_bytes, rb, "native rb");
     let bind = dev.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("dc pvr"),
@@ -645,14 +659,22 @@ fn build(job: Job) -> Stage {
         pass.set_pipeline(&core.down);
         pass.dispatch_workgroups(w.div_ceil(8) as u32, h.div_ceil(8) as u32, 1);
     }
-    enc.copy_buffer_to_buffer(sb(&st.hi), 0, sb(&st.rb_hi), 0, hi_bytes);
+    st.direct = st.pool.copy(&mut enc, sb(&st.hi), 0, hi_bytes);
+    if st.direct.is_none() {
+        ensure(dev, &mut st.rb_hi, hi_bytes, rb, "hi rb");
+        enc.copy_buffer_to_buffer(sb(&st.hi), 0, sb(&st.rb_hi), 0, hi_bytes);
+    }
     enc.copy_buffer_to_buffer(sb(&st.native), 0, sb(&st.rb_native), 0, nat_bytes);
     q.submit([enc.finish()]);
-    let hi_slice = sb(&st.rb_hi).slice(..hi_bytes);
-    let done = mapped.clone();
-    hi_slice.map_async(wgpu::MapMode::Read, move |_| {
-        done.fetch_add(1, std::sync::atomic::Ordering::Release);
-    });
+    if st.direct.is_some() {
+        mapped.fetch_add(1, std::sync::atomic::Ordering::Release);
+    } else {
+        let hi_slice = sb(&st.rb_hi).slice(..hi_bytes);
+        let done = mapped.clone();
+        hi_slice.map_async(wgpu::MapMode::Read, move |_| {
+            done.fetch_add(1, std::sync::atomic::Ordering::Release);
+        });
+    }
     let done = mapped.clone();
     sb(&st.rb_native)
         .slice(..nat_bytes)
@@ -903,13 +925,23 @@ impl Gpu {
     /// Wait for the submitted render and read it back; `None` when the
     /// device failed or nothing was submitted.
     pub fn finish(&mut self) -> Option<Output> {
+        let mut output = self.finish_picture()?;
+        if let Some(frame) = output.direct.take() {
+            output.hi = frame.pixels().to_vec();
+        }
+        Some(output)
+    }
+
+    pub(crate) fn finish_picture(&mut self) -> Option<Output> {
         let (w, h, k) = self.pending.take()?;
         let t = std::time::Instant::now();
         if !self.take_stage(true) {
             return None;
         }
         let core = self.core.clone();
-        let _ = core.device.poll(wgpu::PollType::wait_indefinitely());
+        if self.mapped.load(std::sync::atomic::Ordering::Acquire) < 2 {
+            let _ = core.device.poll(wgpu::PollType::wait_indefinitely());
+        }
         if core.failed().is_some() {
             return None;
         }
@@ -939,11 +971,17 @@ impl Gpu {
             buf.unmap();
             out
         };
-        let st = self.stage.as_ref().expect("stage");
-        let hi = read(&st.rb_hi, hi_words, &mut self.spare);
+        let st = self.stage.as_mut().expect("stage");
+        let direct = st.direct.take();
+        let hi = if direct.is_some() {
+            Vec::new()
+        } else {
+            read(&st.rb_hi, hi_words, &mut self.spare)
+        };
         let native = read(&st.rb_native, w * h, &mut self.spare);
         self.wait_ns = t.elapsed().as_nanos() as u64;
         Some(Output {
+            direct,
             native,
             w,
             h,
