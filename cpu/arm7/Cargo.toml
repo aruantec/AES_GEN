@@ -1,0 +1,9 @@
+[package]
+name = "aruangen-arm7"
+version = "0.1.0"
+edition = "2024"
+description = "ARM7 (ARMv4, ARM state) interpreter for sound processors, written from the ARM architecture reference"
+license = "MIT"
+
+[dependencies]
+aruan-snap = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }

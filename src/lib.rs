@@ -3,5 +3,6 @@
 //! runs on top of it.
 
 pub mod archive;
+pub mod dc;
 pub mod mars;
 pub mod md;

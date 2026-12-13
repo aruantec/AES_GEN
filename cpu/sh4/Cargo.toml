@@ -1,0 +1,9 @@
+[package]
+name = "aruangen-sh4"
+version = "0.1.0"
+edition = "2024"
+description = "Hitachi SH-4 (SH7750 / SH7091) interpreter with its on-chip modules, written from the SH-4 hardware and programming manuals"
+license = "MIT"
+
+[dependencies]
+aruan-snap = { git = "https://github.com/aruantec/AES_CPS-X", branch = "main" }

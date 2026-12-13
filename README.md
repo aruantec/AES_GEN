@@ -1,6 +1,6 @@
 # AruanGEN
 
-AES Oxide - Sega console emulator cores in Rust: Mega Drive / Genesis and 32X
+AES Oxide - Sega console emulator cores in Rust: Mega Drive / Genesis, 32X and Dreamcast
 
 A standalone library crate. The host loads a game image, drives
 `run_frame`, pulls the picture and stereo audio, and feeds controller
@@ -98,6 +98,112 @@ Mega Drive core (`aruangen::mars::Mars`). **No BIOS is needed.**
 - Savestates carry the composited picture; reset sends VRES; debug
   report and views (both frame buffers, the 32X palette).
 
+## Dreamcast
+
+The Dreamcast (`aruangen::dc::Dreamcast`). **No BIOS is needed**: the
+start-up and the system calls are built in, and so is a ROM font.
+
+- **CPU**: an SH-4 interpreter and an x86-64 recompiler (`aruangen-sh4`,
+  in this repository; the recompiler is on by default and produces the
+  interpreter's results instruction for instruction —
+  `AES_DC_CPU=interpreter` keeps the interpreter):
+  the full integer instruction set, the FPU with both register banks,
+  single / double precision, 64-bit moves, FIPR / FTRV / FSRRA / FSCA,
+  banked registers, exceptions and interrupts, the store queues, the
+  operand cache as RAM, the TLB for programs that turn the MMU on, and
+  the on-chip timers (TMU), interrupt controller, DMA controller and
+  serial port. Polling loops that only wait are skipped up to the next
+  event. It passes the SingleStepTests SH-4 vectors (115,500 cases).
+- **System**: main memory, the system ASIC's interrupt controller and
+  DMA engines (channel 2 to the tile accelerator and textures, sort
+  DMA, PVR DMA, the G1 GD-ROM and G2 sound DMA), the Maple bus with a
+  standard controller on ports A and B and a Visual Memory unit (a
+  formatted 128 KiB card, saved as a raw image), the real-time clock,
+  and a system flash with the console's settings (region from the
+  disc, English by default; `Dreamcast::set_language` picks Japanese,
+  English, German, French, Spanish or Italian, `set_clock` sets the
+  clock).
+- **Discs**: GD-ROM dumps as `.gdi` sheets (one file per track) and
+  DiscJuggler `.cdi` images; the CD boot loader's scrambled program
+  order is undone. The GD-ROM is served through the system calls
+  (reads, TOC, streams, CD audio playback, subcodes) and a subset of
+  the drive's packet interface.
+- **Graphics (PowerVR2)**: the tile accelerator (polygon, sprite and
+  modifier-volume parameters, every vertex type, user clips), opaque /
+  punch-through / translucent lists with per-pixel sorting or
+  pre-sorting, modifier volumes (shadows, two-volume polygons),
+  textures (twiddled, scan order, strided, VQ, 4 / 8-bit palettes,
+  1555 / 565 / 4444 / YUV, mipmaps), bilinear filtering, all shading
+  instructions, offset colours, table and vertex fog, blending, the
+  frame-buffer formats, the YUV converter for movies, and the video
+  output (VGA 480p for games that support the VGA box, otherwise
+  interlaced 480i). Two renderers draw the same stages: a **GPU
+  renderer** (wgpu, the default; 1x-4x internal resolution with
+  `set_scale`, one fixed compute program so nothing compiles during a
+  game; 4x costs about the same as 1x) and the **software renderer** it
+  is checked against (used when no GPU is available, or with
+  `AES_DC_RENDERER=software`). Edges shared by two triangles belong to
+  exactly one of them, so shadows and meshes have no seams. The GPU
+  renderer never holds the machine up: the triangle lists are prepared
+  on a build thread, and with `set_lazy_present(true)` a front end takes
+  each picture when the GPU is done with it (`refresh_picture`,
+  `framebuffer_shared`) instead of waiting at the vertical blank.
+- **Sound (AICA)**: the ARM7 sound CPU (`aruangen-arm7`, passing the
+  SingleStepTests ARM7TDMI ARM-state vectors), 64 channels with 16 /
+  8-bit PCM, ADPCM and noise, loops (with the loop-start link to the
+  envelope), the four-segment envelope with key scaling, total level,
+  LFOs, panning and send levels, the three timers and both interrupt
+  controllers, CD audio mixed in; 44.1 kHz stereo. Not yet: the effect
+  DSP (reverb and other effects are silent) and the filter envelope.
+- Savestates carry the picture on screen; the Visual Memory is
+  `nvram` / `set_nvram`.
+
+Usage:
+
+```rust
+use aruangen::dc::{button, Dreamcast, Inputs};
+
+let mut dc = Dreamcast::load("game.gdi".as_ref())?;  // or a .cdi, or a folder
+dc.set_scale(2);                                     // GPU renderer at 2x
+let mut i = Inputs::default();
+i.pads[0].buttons = button::START;
+dc.set_inputs(i);
+dc.run_frame();
+let (pixels, width, height) = dc.framebuffer();      // 640 x 480 (x scale), present at 4:3
+let audio = dc.take_audio();                         // interleaved stereo i16, 44.1 kHz
+let state = dc.save_state();                         // dc.load_state(&state)
+let vmu = dc.nvram();                                // dc.set_nvram(&data)
+let gpu = dc.gpu_active();
+let jit = dc.jit_active();                           // SH-4 recompiler in use
+let prof = dc.take_profile();                        // where the host time went
+dc.change_disc("disc2.gdi".as_ref())?;               // multi-disc games: the lid opens and closes
+if dc.exited() { dc.reset(); }                       // the game left for the console's menu
+```
+
+Examples: `cargo run --release --example dcshot -- <image> 1800 out.png
+start@600`, `dcsurvey <folder> 3600 <shots dir>`, `dcinfo <image>`.
+
+Status: all 27 discs of the test library (GD-ROM dumps and two
+self-booting CD-Rs), run for 60 s each with start / A pressed now and
+then, boot, draw through the PowerVR (title screens, menus, movies
+through the YUV converter, gameplay in Dead or Alive 2, Virtua Fighter
+3tb, Street Fighter Zero 3, Soul Calibur, Capcom vs. SNK Pro, Sword of
+the Berserk, Guilty Gear X, Marvel vs. Capcom 2 and others) and play
+sound. Speed (recompiler, GPU renderer; one thread for the CPUs, one
+for building the render lists): Soul Calibur's fights take 4-5.5 ms
+per frame of the machine's thread at any internal resolution from 1x
+to 4x when the front end presents lazily, Dead or Alive 2's about 7 ms,
+Marvel vs. Capcom 2 and Capcom vs. SNK Pro 3-5 ms; loading screens
+that keep the SH-4 busy the whole frame 6-7 ms. The CPU core passes the
+SingleStepTests SH-4 vectors (interpreter) and matches the interpreter
+on random programs and game traces (recompiler); the sound CPU passes
+the ARM7TDMI ARM-state vectors.
+
+Known gaps: no AICA effect DSP (reverb sends are silent) and no filter
+envelope, the region array is read for the render size only (not per
+tile), mip levels per triangle, no modem / broadband adapter, and an
+optional real-BIOS start-up is not offered yet.
+
 ## Usage
 
 ```rust
@@ -143,7 +249,12 @@ cargo run --release --example mdshot -- <game.zip> 600 out.png start@300
 cargo run --release --example mdsurvey -- <folder> 900
 cargo run --release --example marsshot -- <game.zip> 900 out.png start@600
 cargo run --release --example marssurvey -- <folder> 1800 <shots dir>
+cargo run --release --example dcshot -- <image.gdi> 1800 out.png start@600
+cargo run --release --example dcsurvey -- <folder> 3600 <shots dir>
 ```
+
+The `host-gpu` feature (default) builds the Dreamcast's wgpu renderer;
+without it only the software renderer is built.
 
 The 68000, Z80 and SH-2 cores come from the AruanCPSX repository
 (github.com/aruantec/AES_CPS-X).
