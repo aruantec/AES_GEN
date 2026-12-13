@@ -120,6 +120,7 @@ pub struct Saturn {
     /// Why the GPU renderer is not used (empty when it is).
     pub gpu_note: String,
     scale: u32,
+    smooth_rgb: bool,
     /// Lazy presentation: the GPU picture is taken by `refresh_picture`,
     /// never waited for at the vertical blank.
     lazy: bool,
@@ -256,6 +257,7 @@ impl Saturn {
             gpu_tried: false,
             gpu_note: String::new(),
             scale: 1,
+            smooth_rgb: false,
             lazy: false,
             submitted: false,
             shown: None,
@@ -483,6 +485,11 @@ impl Saturn {
         }
     }
 
+    /// Smooth RGB sprites and textures on the GPU only.
+    pub fn set_texture_smoothing(&mut self, enabled: bool) {
+        self.smooth_rgb = enabled;
+    }
+
     /// Internal resolution of the GPU renderer (1..=4).
     pub fn set_scale(&mut self, k: u32) {
         self.scale = k.clamp(1, 4);
@@ -562,7 +569,10 @@ impl Saturn {
         }
         let b = &mut self.bus;
         let src = match b.vdp1.take_sprite_job() {
-            Some(j) => gpu::SpriteSrc::Prims(j),
+            Some(mut j) => {
+                j.smooth_rgb = self.smooth_rgb;
+                gpu::SpriteSrc::Prims(j)
+            }
             None => {
                 let d = b.vdp1.display();
                 gpu::SpriteSrc::Native { fb: d.fb.to_vec(), width: d.width, bits8: d.bits8, rotate: d.rotate }
@@ -665,6 +675,14 @@ impl Saturn {
             } else {
                 chip.run(&mut view, self.debt[cpu] as u32) as i64
             };
+            // The HLE library writes through the board, bypassing the
+            // calling SH-2's write-through cache. Drop stale lines before
+            // the caller validates its directory and save contents.
+            for (addr, len) in view.b.bup_writes.drain(..) {
+                for offset in (0..len.saturating_add(addr & 15)).step_by(16) {
+                    chip.cache.purge((addr & !15).wrapping_add(offset));
+                }
+            }
             self.debt[cpu] -= used;
             if cpu == 0 {
                 self.stats.master_clocks += used as u64;
@@ -686,10 +704,17 @@ impl Saturn {
 
     /// Run both CPUs and the clocked devices for `clocks`.
     fn run_clocks(&mut self, clocks: u32) {
+        // GS-9108: during play the master can miss the sound driver's
+        // refill deadlines under fire. The two driver levels in high
+        // RAM are both 15 in play, zero at startup. Keep boot timing
+        // unchanged: advancing the master too soon stalls CD startup.
+        let streaming = self.product == "GS-9108"
+            && self.bus.wram_h[0x6340..0x6348] == [0, 0, 0, 15, 0, 0, 0, 15];
         let mut left = clocks as i64;
         while left > 0 {
             let step = left.min(SLICE);
-            self.timed(|p| &mut p.master_ns, |m| m.turn(0, step));
+            let master = if streaming { step * 4 } else { step };
+            self.timed(|p| &mut p.master_ns, |m| m.turn(0, master));
             if self.slave_on {
                 self.timed(|p| &mut p.slave_ns, |m| m.turn(1, step));
             }
@@ -747,6 +772,9 @@ impl Saturn {
                 }
                 smpc::Action::SoundOff => {
                     self.bus.sync_sound();
+                    if self.product == "T-1226G" {
+                        self.bus.scsp.release_xmen_logo();
+                    }
                     self.bus.scsp.set_cpu_running(false);
                 }
                 smpc::Action::Clock(c) => self.change_clock(c),
@@ -871,6 +899,10 @@ impl Saturn {
 
     /// Run until the next V-blank-in (one frame).
     pub fn run_frame(&mut self) {
+        // Also catches older states saved with the driver already parked.
+        if self.product == "GS-9108" {
+            self.bus.scsp.recover_harrier_driver();
+        }
         let total = self.bus.vdp2.total_lines() + 8;
         for _ in 0..total {
             if self.run_line() {
@@ -922,8 +954,11 @@ impl Saturn {
             return Err("not a Saturn savestate".into());
         }
         let mut r = Reader::new(&data[8..]);
-        self.bus.load(&mut r)?;
+        let bus_version = self.bus.load(&mut r)?;
         self.master.load(&mut r)?;
+        if bus_version < 3 {
+            self.bus.resume_dma_entry(self.master.cpu.r[15], self.master.cpu.vbr);
+        }
         self.slave.load(&mut r)?;
         self.slave_on = r.bool()?;
         self.debt = [r.u64()? as i64, r.u64()? as i64];

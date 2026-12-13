@@ -319,7 +319,8 @@ impl Vdp1Gpu {
         let flags = job.bits8 as u32
             | (job.die as u32) << 1
             | (job.dil as u32) << 2
-            | (job.eos as u32) << 3;
+            | (job.eos as u32) << 3
+            | (job.smooth_rgb as u32) << 4;
         let params = [
             k,
             job.width,
@@ -779,6 +780,14 @@ mod tests {
                 }
             }
         }
+        // A magnified RGB edge gains intermediate samples only on
+        // request. The input picture and emulated buffer stay unchanged.
+        let mut job = job;
+        job.vram[0x1000..0x1004].copy_from_slice(&[0x80, 0, 0x80, 31]);
+        job.smooth_rgb = true;
+        let (out, _) = run(&dev, &q, &mut g, &job, 4);
+        let at = 80 * 2048 + 40;
+        assert!(out[at..at + 8].iter().any(|&v| (0x8001..0x801f).contains(&v)));
     }
 
     /// At k = 4 the polygons are rasterized at 4x: a diagonal edge runs

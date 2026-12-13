@@ -27,7 +27,7 @@ struct Params {
     k: u32,
     width: u32,      // native pixels per row
     height: u32,     // native rows
-    flags: u32,      // 1 bits8, 2 die, 4 dil, 8 eos
+    flags: u32,      // 1 bits8, 2 die, 4 dil, 8 eos, 16 smooth RGB
     nprims: u32,
     nlines: u32,
     node_cap: u32,
@@ -315,7 +315,36 @@ fn sample(pr: Prim, j: i32, m: i32, row: i32, hss: bool) -> u32 {
     if (hss) {
         u = min((u & ~1) | select(0, 1, (P.flags & 8u) != 0u), pr.tw - 1);
     }
-    return resolve_texel(pr, raw(pr, tcol(pr, u), row));
+    let nearest = resolve_texel(pr, raw(pr, tcol(pr, u), row));
+    // Preserve native coverage, transparency and palette indices. Only
+    // interpolate actual RGB words, including RGB lookup-table entries.
+    if ((P.flags & 17u) != 16u || P.k == 1u || hss || (nearest & 0x18000u) != 0x18000u
+        || (pr.mode != 1u && pr.mode != 5u)) {
+        return nearest;
+    }
+    let lines = prims[pr.base + 31u];
+    let size = vec2<f32>(f32(pr.tw), f32(pr.th));
+    let span_size = vec2<f32>(f32(m + 1), f32(lines));
+    let step = vec2<f32>(f32(j), f32(g_key & 32767u));
+    let uv = clamp((step + 0.5) * size / span_size - 0.5, vec2<f32>(0.0), size - 1.0);
+    let lo = vec2<i32>(uv);
+    let hi = min(lo + vec2<i32>(1), vec2<i32>(pr.tw - 1, pr.th - 1));
+    let y0 = select(lo.y, pr.th - 1 - lo.y, pr.flip_v);
+    let y1 = select(hi.y, pr.th - 1 - hi.y, pr.flip_v);
+    let x0 = tcol(pr, lo.x);
+    let x1 = tcol(pr, hi.x);
+    let a = resolve_texel(pr, raw(pr, x0, y0));
+    let b = resolve_texel(pr, raw(pr, x1, y0));
+    let c = resolve_texel(pr, raw(pr, x0, y1));
+    let d = resolve_texel(pr, raw(pr, x1, y1));
+    if ((a & b & c & d & 0x18000u) != 0x18000u) {
+        return nearest;
+    }
+    let f = fract(uv);
+    let top = mix(vec3<f32>(channels(a)), vec3<f32>(channels(b)), f.x);
+    let bot = mix(vec3<f32>(channels(c)), vec3<f32>(channels(d)), f.x);
+    let rgb = vec3<u32>(round(mix(top, bot, f.y)));
+    return 0x18000u | rgb.x | (rgb.y << 5u) | (rgb.z << 10u);
 }
 
 fn span(pr: Prim, l: vec2<i32>, r: vec2<i32>, row: i32, gl: vec3<i32>, gr: vec3<i32>, aa: bool) {

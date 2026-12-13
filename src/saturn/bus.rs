@@ -46,6 +46,8 @@ pub struct Bus {
     pub hle: bool,
     pub wram_l: Box<[u8]>,
     pub wram_h: Box<[u8]>,
+    /// Guest buffers written by built-in backup services during this CPU turn.
+    pub bup_writes: Vec<(u32, u32)>,
     pub bram: Box<[u8]>,
     pub bram_dirty: bool,
     pub smpc: Smpc,
@@ -83,9 +85,9 @@ pub struct Bus {
     sound_irq: bool,
     /// Return address of the last host call (logs).
     caller: u32,
-    /// SYS_CHGUIPR's table (0 = none) and the SCU masks saved by the
+    /// SYS_CHGUIPR's installed table and the SCU masks saved by the
     /// interrupt dispatchers (bit 16 set = saved, 0 = nothing to restore).
-    uipr: u32,
+    uipr: Option<[u32; 32]>,
     ims_stack: Vec<u32>,
     /// SCU interrupts the master accepted since the scheduler last
     /// counted them (statistics).
@@ -110,6 +112,7 @@ impl Bus {
             rom,
             hle,
             wram_l: vec![0; WRAM_SIZE].into_boxed_slice(),
+            bup_writes: Vec::new(),
             wram_h: vec![0; WRAM_SIZE].into_boxed_slice(),
             bram: vec![0; BRAM_SIZE].into_boxed_slice(),
             bram_dirty: false,
@@ -138,7 +141,7 @@ impl Bus {
             calls: BTreeMap::new(),
             sound_irq: false,
             caller: 0,
-            uipr: 0,
+            uipr: None,
             ims_stack: Vec::new(),
             acks: 0,
         }
@@ -571,6 +574,58 @@ impl Bus {
         self.wait = w;
     }
 
+    // SYS_CHGUIPR consumes the table at call time. Games may load
+    // unrelated graphics into that same temporary memory afterwards.
+    fn install_priorities(&mut self, addr: u32) {
+        self.uipr = (addr != 0).then(|| {
+            std::array::from_fn(|i| self.mem_r32(addr.wrapping_add(i as u32 * 4)))
+        });
+    }
+
+    // A legacy state can be suspended in a V-blank callback which
+    // interrupted the old, unguarded DMA entry before ID_ENTER. The
+    // callback may itself be waiting for that completion. Requeue the
+    // acknowledged vector and return through the matching register pops
+    // so the preempted entry cannot deliver it a second time.
+    pub(super) fn resume_dma_entry(&mut self, sp: u32, vbr: u32) {
+        if !self.hle || vbr != hle::MASTER_VBR || self.ims_stack.len() != 1
+            || sp & 3 != 0 || !(0x0600_0000..=0x060f_fe00).contains(&sp)
+        {
+            return;
+        }
+        // Only recognize our own dispatcher frames. The inner entry
+        // saved 11 registers after the SH-2 stacked PC and SR.
+        let base = hle::DISPATCH[0];
+        let mut callback = false;
+        for ret in (sp + 48..sp + 256).step_by(4) {
+            callback |= self.mem_r32(ret - 48) == base + 0x3a;
+            if !callback {
+                continue;
+            }
+            let vector = self.mem_r32(ret - 4);
+            let pc = self.mem_r32(ret);
+            let sr = self.mem_r32(ret + 4);
+            if !(0x49..=0x4b).contains(&vector) || !(base + 4..=base + 18).contains(&pc)
+                || pc & 1 != 0 || sr & !0x303 != (scu::level_of(vector - 0x40) as u32) << 4
+                || self.mem_r32(vbr + vector * 4) != hle::dispatcher(0, vector)
+                || self.scu.dma_busy[(0x4b - vector) as usize] != 0
+                || (self.scu.ims | self.scu.ist) & (1 << (vector - 0x40)) != 0
+            {
+                continue;
+            }
+            let saved = (pc - base) / 2;
+            // Both prologues must have saved the same live registers.
+            if !(0..saved).all(|i| {
+                self.mem_r32(ret + 8 + i * 4) == self.mem_r32(ret - 8 - (saved - i) * 4)
+            }) {
+                continue;
+            }
+            self.mem_w32(ret, base + 0x40 + (9 - saved) * 2);
+            self.scu.raise(vector - 0x40);
+            break;
+        }
+    }
+
     fn host_call(&mut self, id: u32) -> u32 {
         *self.calls.entry(id).or_insert(0) += 1;
         let [a0, a1, ..] = self.port;
@@ -645,7 +700,7 @@ impl Bus {
             // its V-blank routine for a DMA-end interrupt its entry
             // allows.
             0x20 => {
-                self.uipr = a0;
+                self.install_priorities(a0);
                 0
             }
             hle::ID_ENTER => {
@@ -657,8 +712,8 @@ impl Bus {
                     // value (the SYS_SETSCUMSK / SYS_CHGSCUMSK variable)
                     // and written to IMS at its start. Without a table the
                     // start-up's own masks the routine's level and below.
-                    let (sr, m) = if self.uipr != 0 {
-                        let e = self.mem_r32(self.uipr + (v - 0x40) * 4);
+                    let (sr, m) = if let Some(table) = &self.uipr {
+                        let e = table[(v - 0x40) as usize];
                         ((e >> 16) & 0xF0, e & 0xFFFF)
                     } else {
                         let bit = if v < 0x50 { v - 0x40 } else { v - 0x50 + 16 };
@@ -736,7 +791,7 @@ impl Bus {
     }
 
     pub fn save(&self, w: &mut Writer) {
-        w.u8(2);
+        w.u8(3);
         w.bytes(&self.wram_l);
         w.bytes(&self.wram_h);
         w.bytes(&self.bram);
@@ -756,14 +811,19 @@ impl Bus {
         w.u64(self.hz);
         w.bool(self.sound_irq);
         w.bool(self.aip_done);
-        w.u32(self.uipr);
+        w.bool(self.uipr.is_some());
+        if let Some(table) = &self.uipr {
+            for &entry in table {
+                w.u32(entry);
+            }
+        }
         w.u32s(&self.ims_stack);
         self.cart.save(w);
     }
 
-    pub fn load(&mut self, r: &mut Reader) -> Result<()> {
+    pub fn load(&mut self, r: &mut Reader) -> Result<u8> {
         let ver = r.u8()?;
-        if ver != 1 && ver != 2 {
+        if !(1..=3).contains(&ver) {
             return Err("bus state version".into());
         }
         r.bytes_into(&mut self.wram_l)?;
@@ -787,14 +847,24 @@ impl Bus {
         self.hz = r.u64()?;
         self.sound_irq = r.bool()?;
         self.aip_done = r.bool()?;
-        self.uipr = r.u32()?;
+        if ver < 3 {
+            self.install_priorities(r.u32()?);
+        } else if r.bool()? {
+            let mut table = [0; 32];
+            for entry in &mut table {
+                *entry = r.u32()?;
+            }
+            self.uipr = Some(table);
+        } else {
+            self.uipr = None;
+        }
         self.ims_stack = r.u32s()?;
         if ver >= 2 {
             self.cart.load(r)?;
         } else {
             self.cart = super::cart::Cart::default();
         }
-        Ok(())
+        Ok(ver)
     }
 }
 

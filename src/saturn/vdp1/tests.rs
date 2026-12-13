@@ -1408,6 +1408,29 @@ fn vbout(v: &mut Vdp1) {
     v.run(LATCH_DELAY);
 }
 
+/// A trigger immediately followed by automatic drawing at V-blank-out
+/// must not leave the first few sprites of the next field on this one.
+#[test]
+fn automatic_field_does_not_overlay_the_next_shadow() {
+    let mut v = Vdp1::new();
+    v.write16(REG + 4, 2);
+    put_cmd(&mut v, 0, rect(0, 0, 63, 31, 0x801f));
+    put_end(&mut v, 0x20);
+    vbout(&mut v);
+    assert!(v.run(10000));
+    v.vblank_in();
+    v.write16(REG + 4, 0);
+    put_cmd(&mut v, 0, rect(0, 0, 63, 31, 0x1400));
+    v.vblank_out();
+    v.run(96);
+    v.write16(REG + 4, 1);
+    v.write16(REG + 4, 2);
+    v.run(LATCH_DELAY - 96);
+    assert_eq!(&v.display().fb[..2], &0x801fu16.to_be_bytes());
+    assert!(v.run(10000));
+    assert_eq!(&v.draw_fb()[..2], &0x1400u16.to_be_bytes());
+}
+
 /// Panzer Dragoon's intro: VBE set at V-blank-in, FBCR = 3 written right
 /// after V-blank-out. The VDP1 latches FBCR one line after V-blank-out,
 /// so that vertical blank's erase and the change belong together: the
@@ -1502,4 +1525,64 @@ fn vblank_erase_clears_batsugun_rows_and_stays_finite() {
     assert_eq!(px(&v, disp, 31, 113), 0x7FFF);
     assert_eq!(px(&v, disp, 32, 113), 0);
     assert_eq!(px(&v, disp, 0, 239), 0);
+}
+
+#[test]
+fn manual_repeat_keeps_the_picture_until_the_requested_swap() {
+    let mut v = Vdp1::new();
+    v.write16(REG + 6, 0x8123);
+    v.write16(REG + 10, 8 << 9 | 7);
+    v.write16(REG + 2, 3);
+    vbout(&mut v);
+    let shown = v.draw_fb ^ 1;
+    v.vblank_in();
+    v.write16(REG, 8);
+    v.run(1708 * 4);
+    v.write16(REG, 0);
+    vbout(&mut v);
+    assert_eq!(px(&v, shown, 0, 0), 0);
+    v.vblank_in();
+    v.run(1708 * 4);
+    v.write16(REG + 2, 3);
+    vbout(&mut v);
+    assert_eq!(v.draw_fb, shown);
+    assert_eq!(px(&v, shown, 0, 0), 0x8123);
+}
+
+#[test]
+fn wide_clock_erase_covers_the_last_visible_strip() {
+    let mut v = Vdp1::new();
+    v.set_display_area(352, 224);
+    v.write16(REG + 6, 0x8123);
+    v.write16(REG + 10, 44 << 9 | 224);
+    v.write16(REG + 2, 3);
+    v.vblank_out();
+    v.run(1820);
+    v.vblank_in();
+    v.write16(REG, 8);
+    v.write16(REG + 2, 3);
+    v.run(39 * 1820);
+    v.vblank_out();
+    v.run(1820);
+    assert_eq!(px(&v, v.draw_fb, 351, 182), 0x8123);
+    assert_eq!(px(&v, v.draw_fb, 351, 184), 0x8123);
+    assert_eq!(px(&v, v.draw_fb, 0, 185), 0);
+}
+
+#[test]
+fn last_pass_replays_over_the_first_pass_pixels() {
+    let mut v = Vdp1::new();
+    v.set_gpu_jobs(true);
+    for (x, color) in [(0, 0x801f), (8, 0x83e0)] {
+        put_cmd(&mut v, 0, rect(x, 0, x + 3, 3, color));
+        put_end(&mut v, 0x20);
+        v.write16(REG + 4, 1);
+        while !v.run(1000) {}
+    }
+    v.write16(REG + 2, 3);
+    vbout(&mut v);
+    let job = v.take_sprite_job().expect("replay the last draw");
+    assert_eq!(job.prims.len(), 1);
+    assert_eq!(&job.base[..2], &0x801fu16.to_be_bytes());
+    assert_eq!(&job.native[16..18], &0x83e0u16.to_be_bytes());
 }

@@ -769,6 +769,10 @@ impl ScuDsp {
         if instr & (1 << 12) == 0 {
             let sel = (instr >> 8) & 7;
             let mut addr = self.ra0.wrapping_shl(2);
+            // DMA4 reads from high work RAM advance one longword.
+            // Capcom's palette converter consumes eight packed pairs
+            // per pass. Applying the output stride skips half the colours.
+            let step = if addr & ADDR_MASK >= 0x0600_0000 && step == 8 { 4 } else { step };
             for i in 0..n {
                 let v = bus.read32(addr & ADDR_MASK);
                 if sel >= 4 {
@@ -1512,6 +1516,17 @@ mod tests {
         assert_eq!(bus.writes, vec![(0x800, 0xA), (0x804, 0xB), (0x808, 0xC)]);
         assert_eq!(dsp.wa0, 0x203);
         assert_eq!(dsp.ct, [0, 0, 3, 1]);
+    }
+
+    #[test]
+    fn dma4_reads_a_packed_palette_from_high_work_ram() {
+        let mut dsp = ScuDsp::new();
+        let mut bus = Bus::new();
+        let start = 0x0600_0000u32;
+        let prog = [mvi((start >> 2) as i32, D_RA0), dma_in(3, 2, 8), ENDI];
+        exec(&mut dsp, &prog, &mut bus);
+        assert_eq!(bus.reads, (0..8).map(|i| start + i * 4).collect::<Vec<_>>());
+        assert_eq!((dsp.ra0 << 2) & ADDR_MASK, start + 32);
     }
 
     #[test]

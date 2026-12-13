@@ -621,6 +621,39 @@ impl Scsp {
         self.cpu_running = on;
     }
 
+    /// GS-9108 leaves the 68000 parked after RESET (4e70, then BRA.S
+    /// to itself). Pulse only the sound CPU, preserving RAM and SCSP
+    /// state. Check the driver code too, so another loop is left alone.
+    pub(super) fn recover_harrier_driver(&mut self) {
+        if self.cpu_running && self.cpu.pc == 0xe1a
+            && self.ram[0xe18..0xe1c] == [0x4e, 0x70, 0x60, 0xfe]
+        {
+            self.set_cpu_running(false);
+            self.set_cpu_running(true);
+        }
+    }
+
+    /// Skipping the Capcom logo can halt the driver before it releases
+    /// its 64 KiB PCM8 loops. The loader then overwrites their samples.
+    /// Only release this pair, leaving the fight movie and CD audio alone.
+    pub(super) fn release_xmen_logo(&mut self) {
+        for i in 0..2 {
+            if self.sr(i, 0) != 0x0832 + i as u32 || self.sr(i, 1) != 0
+                || self.sr(i, 2) != 0 || self.sr(i, 3) != 0xffff
+            {
+                return;
+            }
+        }
+        for i in 0..2 {
+            self.set(i * 32, self.sr(i, 0) & !0x0800);
+            let slot = &mut self.slots[i];
+            slot.keyed = false;
+            if slot.active {
+                slot.seg = Seg::Release;
+            }
+        }
+    }
+
     /// The interrupt line to the main CPU (SCU "sound request").
     pub fn sh2_irq(&self) -> bool {
         self.r(R_MCIPD) & self.r(R_MCIEB) & 0x7FF != 0

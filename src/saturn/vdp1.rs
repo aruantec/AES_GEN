@@ -47,7 +47,7 @@
 //!    display buffer during the vertical blank,
 //!    limited to the words the blank had time for: (clocks counted by
 //!    `run` between `vblank_in` and `vblank_out`, plus the line to the
-//!    change) x 1508 / 1708 — the manual's (pixels per line - 200) x blank lines,
+//!    change) x (line clocks - 200) / line clocks — the manual's (pixels per line - 200) x blank lines,
 //!    1 word (one 16-bit pixel or two 8-bit pixels) per clock, in raster
 //!    order;
 //!    The window starts at V-blank-in ("V-blank erase is started after
@@ -124,7 +124,7 @@ pub const CLUT_FETCH: u64 = 16;
 const LINE_CLOCKS: u64 = 1708;
 /// Clocks from V-blank-out to the field latch (one line).
 pub const LATCH_DELAY: u32 = LINE_CLOCKS as u32;
-const ERASE_CLOCKS: u64 = 1508;
+const ERASE_OVERHEAD: u64 = 200;
 /// At most this many primitives are kept per draw (a command list that
 /// loops forever keeps drawing; the list is for replay / debugging).
 const MAX_PRIMS: usize = 16384;
@@ -154,6 +154,8 @@ pub struct Display<'a> {
 /// exactly.
 #[derive(Clone)]
 pub struct SpriteJob {
+    /// Presentation-only interpolation of enlarged RGB texels.
+    pub smooth_rgb: bool,
     pub prims: Vec<Prim>,
     /// VRAM (512 KiB) as the primitives read it.
     pub vram: Vec<u8>,
@@ -215,6 +217,7 @@ pub struct Vdp1 {
     tvmr: u16,
     fbcr: u16,
     ptmr: u16,
+    trigger_pending: bool,
     ewdr: u16,
     ewlr: u16,
     ewrr: u16,
@@ -313,6 +316,7 @@ impl Vdp1 {
             tvmr: 0,
             fbcr: 0,
             ptmr: 0,
+            trigger_pending: false,
             ewdr: 0,
             ewlr: 0,
             ewrr: 0,
@@ -508,7 +512,13 @@ impl Vdp1 {
             }
             0x04 => {
                 self.ptmr = v & 3;
-                if v & 3 == 1 {
+                // In the automatic swap window Space Harrier strobes
+                // PTMR 1 then 2 before VDP1 gets a single clock. Sample
+                // the trigger on that clock: otherwise the next list's
+                // opening shadows overwrite the completed player sprite.
+                self.trigger_pending = self.ptmr == 1 && self.latch_due.is_some()
+                    && self.l_ptm == 2 && self.fbcr & 2 == 0;
+                if self.ptmr == 1 && !self.trigger_pending {
                     self.start_draw();
                 }
             }
@@ -516,6 +526,7 @@ impl Vdp1 {
             0x08 => self.ewlr = v,
             0x0A => self.ewrr = v,
             0x0C => {
+                self.trigger_pending = false;
                 // Forced termination: the draw stops (well within the
                 // manual's ~30 clocks); COPR keeps the command it was in.
                 if self.drawing {
@@ -532,13 +543,22 @@ impl Vdp1 {
 
     // ---- frame change / erase ----
 
+    // A wide (352 / 704) line has 1820 clocks. Subtract the fixed
+    // blanking overhead from that line, not a fraction of 1708.
+    fn line_period(&self) -> u64 {
+        match self.disp_area[0] {
+            352 | 704 => 1820,
+            _ => LINE_CLOCKS,
+        }
+    }
+
     pub fn vblank_in(&mut self) {
         if self.vbe_due.is_some() {
             self.sample_vbe();
         }
         self.in_vblank = true;
         self.vblank_clocks = 0;
-        self.vbe_due = Some(LINE_CLOCKS as u32);
+        self.vbe_due = Some(self.line_period() as u32);
     }
 
     /// The end of the vertical blank. The field's frame-buffer work (erase,
@@ -557,19 +577,21 @@ impl Vdp1 {
         self.vbe_budget = if self.in_vblank {
             // The erase runs from V-blank-in to the change, one line after
             // V-blank-out (see the module doc: Batsugun's 110-row erase).
-            (self.vblank_clocks + LINE_CLOCKS) * ERASE_CLOCKS / LINE_CLOCKS
+            let line = self.line_period();
+            (self.vblank_clocks + line) * (line - ERASE_OVERHEAD) / line
         } else {
             0
         };
         self.in_vblank = false;
-        self.latch_due = Some(LATCH_DELAY);
+        self.latch_due = Some(self.line_period() as u32);
     }
 
     /// VBE as the vertical blank's erase sees it: "after the display of
     /// one line after the V-blank IN interrupt".
     fn sample_vbe(&mut self) {
         self.vbe_due = None;
-        self.vbe_sampled = Some(self.tvmr & 8 != 0);
+        // Preserve a pending erase while a manual page is repeated.
+        self.vbe_sampled = Some(self.vbe_sampled == Some(true) || self.tvmr & 8 != 0);
     }
 
     /// The field change point (see `vblank_out`).
@@ -585,13 +607,17 @@ impl Vdp1 {
             }
         }
         let vbe = self.vbe_sampled.take().unwrap_or(self.tvmr & 8 != 0);
-        if vbe {
-            self.erase(disp, Some(budget), false);
-            self.display_serial += 1;
-        }
         let fcm = self.fbcr & 2 != 0;
         let fct = self.fbcr & 1 != 0;
         let req = std::mem::take(&mut self.fbcr_req);
+        if vbe && fcm && !req {
+            // The page is still being scanned. Erasing it now removes
+            // the top of every repeated field in a multi-field draw.
+            self.vbe_sampled = Some(true);
+        } else if vbe {
+            self.erase(disp, Some(budget), false);
+            self.display_serial += 1;
+        }
         if !fcm {
             self.change();
             self.erase_armed = true;
@@ -668,7 +694,10 @@ impl Vdp1 {
         if self.gpu_jobs {
             let j = &mut self.job;
             j.draws += 1;
-            j.ok = j.draws == 1;
+            // A second pass starts from the actual result of the first,
+            // including CPU writes. Its own primitives can be replayed
+            // over that base with the same validity checks as any draw.
+            j.ok = true;
             j.base.clear();
             j.base.extend_from_slice(&self.fb[self.draw_fb][..]);
             j.vram = None;
@@ -711,6 +740,12 @@ impl Vdp1 {
         let data = self.l_ewdr;
         let f = &mut self.fb[buf];
         let mut left = budget.unwrap_or(u64::MAX);
+        // Wide-screen VBE finishes the visible row already in progress.
+        // At 352 dots a 40-line blank starts row 184, leaving a 320-dot
+        // streak in Sonic R if the erase stops partway across that row.
+        if budget.is_some() && self.disp_area[0] == 352 && x1 == 0 && x3 == 351 && !bits8 {
+            left = left.div_ceil(352) * 352;
+        }
         for y in y1..=y3 {
             if bits8 {
                 let mut x = x1;
@@ -762,8 +797,8 @@ impl Vdp1 {
     /// job handed out once left the later fields of a picture — every
     /// second field at 30 fps — to the native buffer stretched), or None
     /// when that buffer is not exactly "the buffer as its draw found it +
-    /// the draw's primitives": no draw on it, more than one draw since it
-    /// became the draw buffer, the CPU wrote into it after the draw
+    /// the last draw's primitives": no draw on it, the CPU wrote into it
+    /// after the last draw
     /// started, VRAM bytes already read were rewritten during the draw,
     /// the primitive list overflowed, the TV mode changed, or it was
     /// erased while shown. The caller then shows the native buffer.
@@ -777,8 +812,9 @@ impl Vdp1 {
         }
         let refused = if self.job.draws == 0 {
             Some("no draw on the buffer")
-        } else if self.job.draws > 1 {
-            Some("several draws on the buffer")
+        } else if self.job.draws > 1 && self.prims.is_empty() {
+            // Nothing in the last pass can add detail to the native base.
+            Some("empty final draw")
         } else if !self.job.ok {
             Some(self.job.why)
         } else if self.job.tvm != self.tvmr & 7 {
@@ -794,6 +830,7 @@ impl Vdp1 {
         let (w, h) = self.geometry();
         let j = &mut self.job;
         Some(SpriteJob {
+            smooth_rgb: false,
             prims: self.prims.clone(),
             vram: j.vram.take().unwrap_or_default(),
             base: std::mem::take(&mut j.base),
@@ -874,6 +911,9 @@ impl Vdp1 {
 
     /// Advance `cycles` clocks; true when a draw ended during them.
     pub fn run(&mut self, cycles: u32) -> bool {
+        if cycles != 0 && std::mem::take(&mut self.trigger_pending) {
+            self.start_draw();
+        }
         let mut left = cycles;
         let mut ended = false;
         loop {
@@ -1147,7 +1187,8 @@ impl Vdp1 {
         [
             self.tvmr,
             self.fbcr,
-            self.ptmr,
+            // Preserve the old register block size and read legacy states.
+            self.ptmr | (self.trigger_pending as u16) << 15,
             self.ewdr,
             self.ewlr,
             self.ewrr,
@@ -1233,6 +1274,8 @@ impl Vdp1 {
             self.lopr,
             self.copr,
         ] = regs;
+        self.trigger_pending = self.ptmr & 0x8000 != 0;
+        self.ptmr &= 3;
         self.fbcr_req = r.bool()?;
         self.erase_armed = r.bool()?;
         self.drawing = r.bool()?;

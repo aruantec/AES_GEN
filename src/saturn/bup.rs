@@ -65,6 +65,7 @@ struct File {
     date: u32,
     size: u32,
     blocks: Vec<usize>,
+    skip: usize,
 }
 
 /// Block size of a device's storage: 64 bytes on the internal 32 KiB,
@@ -78,7 +79,7 @@ fn data_blocks(size: usize, block: usize, blocks: usize) -> (usize, usize) {
     // word. Find the smallest number of further blocks that fits.
     for extra in 0..blocks {
         let head = 34 + 2 * extra + 2;
-        let room = block.saturating_sub(head) + extra * (block - 4);
+        let room = block + extra * (block - 4) - head;
         if room >= size {
             return (extra, head);
         }
@@ -100,16 +101,48 @@ fn files(ram: &[u8]) -> Vec<File> {
         let mut comment = [0; 10];
         comment.copy_from_slice(&ram[o + 16..o + 26]);
         let size = r32(ram, o + 30);
-        let (extra, _) = data_blocks(size as usize, block, blocks);
+        let (extra, head) = data_blocks(size as usize, block, blocks);
+        if extra >= blocks {
+            continue;
+        }
         let mut list = vec![b];
-        for i in 0..extra {
-            let p = o + 34 + i * 2;
-            if p + 2 > o + block {
+        let mut seen = vec![false; blocks];
+        seen[b] = true;
+        let stride = block - 4;
+        let first = 1 + (block - 34) / 2;
+        for i in 0..=extra {
+            let pos = 30 + 2 * i;
+            let p = list[pos / stride] * block + 4 + pos % stride;
+            let next = u16::from_be_bytes([ram[p], ram[p + 1]]) as usize;
+            if i == extra && next == 0 {
+                out.push(File {
+                    start: b, name, lang: ram[o + 15], comment, date: r32(ram, o + 26),
+                    size, blocks: list.clone(), skip: head - 4,
+                });
                 break;
             }
-            list.push(u16::from_be_bytes([ram[p], ram[p + 1]]) as usize);
+            if i == extra || next < 2 || next >= blocks || seen[next] || r32(ram, next * block) != 0 {
+                break;
+            }
+            seen[next] = true;
+            list.push(next);
         }
-        out.push(File { start: b, name, lang: ram[o + 15], comment, date: r32(ram, o + 26), size, blocks: list });
+        // A valid chain always wins, including fragmented files. Old
+        // internal saves could overwrite the spilled table with payload.
+        // Recover only the sole file with a contiguous first block list,
+        // zero continuation markers and no conflicting file headers.
+        if out.last().is_none_or(|f| f.start != b) && block == BLOCK && b == 2
+            && head > block && list.iter().take(first).copied().eq(2..2 + first)
+            && ram[3 * block..].chunks_exact(block).all(|c| c[..4] == [0; 4])
+        {
+            let end = 3 + (size as usize).div_ceil(stride);
+            if end <= blocks {
+                out.push(File {
+                    start: b, name, lang: ram[o + 15], comment, date: r32(ram, o + 26),
+                    size, blocks: (2..end).collect(), skip: stride,
+                });
+            }
+        }
     }
     out
 }
@@ -132,18 +165,10 @@ fn used(ram: &[u8]) -> Vec<bool> {
 /// Data bytes of a file in order.
 fn read_data(ram: &[u8], f: &File) -> Vec<u8> {
     let block = block_of(ram);
-    let (_, head) = data_blocks(f.size as usize, block, ram.len() / block);
-    let mut out = Vec::with_capacity(f.size as usize);
-    let o = f.start * block;
-    out.extend_from_slice(&ram[o + head.min(block)..o + block]);
-    for &b in &f.blocks[1..] {
+    f.blocks.iter().flat_map(|&b| {
         let p = b * block;
-        if p + block <= ram.len() {
-            out.extend_from_slice(&ram[p + 4..p + block]);
-        }
-    }
-    out.truncate(f.size as usize);
-    out
+        ram[p + 4..p + block].iter().copied()
+    }).skip(f.skip).take(f.size as usize).collect()
 }
 
 fn name_eq(a: &[u8; 11], b: &[u8]) -> bool {
@@ -158,6 +183,7 @@ fn get_bytes(bus: &mut Bus, a: u32, n: usize) -> Vec<u8> {
 }
 
 fn put_bytes(bus: &mut Bus, a: u32, d: &[u8]) {
+    bus.bup_writes.push((a, d.len() as u32));
     for (i, &v) in d.iter().enumerate() {
         bus.write8(a + i as u32, v);
     }
@@ -291,7 +317,7 @@ fn on_device(bus: &mut Bus, f: u32, args: [u32; 6], ram: &mut [u8]) -> (u32, boo
                 }
                 ram[o.start * block..o.start * block + 4].fill(0);
             }
-            let (extra, head) = data_blocks(size as usize, block, blocks);
+            let (extra, _) = data_blocks(size as usize, block, blocks);
             let u = used(ram);
             let free: Vec<usize> = (2..blocks).filter(|&b| !u[b]).collect();
             if free.len() < extra + 1 {
@@ -312,20 +338,22 @@ fn on_device(bus: &mut Bus, f: u32, args: [u32; 6], ram: &mut [u8]) -> (u32, boo
             ram[o + 16..o + 16 + c].copy_from_slice(&dir[12..12 + c]);
             ram[o + 26..o + 30].copy_from_slice(&dir[24..28]);
             ram[o + 30..o + 34].copy_from_slice(&size.to_be_bytes());
-            for i in 0..extra {
-                let p = o + 34 + i * 2;
-                ram[p..p + 2].copy_from_slice(&(free[1 + i] as u16).to_be_bytes());
-            }
-            let mut d = &data[..];
-            let first = (block - head.min(block)).min(d.len());
-            ram[o + head..o + head + first].copy_from_slice(&d[..first]);
-            d = &d[first..];
-            for i in 0..extra {
-                let p = free[1 + i] * block;
-                ram[p..p + block].fill(0);
-                let k = (block - 4).min(d.len());
-                ram[p + 4..p + 4 + k].copy_from_slice(&d[..k]);
-                d = &d[k..];
+            // Stream the allocation list, terminator and payload over
+            // the same chain, excluding each continuation's marker.
+            let mut bytes = free[1..=extra].iter()
+                .flat_map(|&b| (b as u16).to_be_bytes())
+                .chain([0, 0])
+                .chain(data)
+                .chain(std::iter::repeat(0));
+            for (i, &b) in free[..=extra].iter().enumerate() {
+                let p = b * block;
+                if i != 0 {
+                    ram[p..p + 4].fill(0);
+                }
+                let offset = if i == 0 { 34 } else { 4 };
+                for dst in &mut ram[p + offset..p + block] {
+                    *dst = bytes.next().unwrap();
+                }
             }
             (0, true)
         }
@@ -402,6 +430,30 @@ mod tests {
         assert_eq!(call(&mut bus, ID_BASE + 5, [0, 0x0600_8000, 0, 0, 0, 0]), 0);
         assert_eq!(call(&mut bus, ID_BASE + 4, [0, 0x0600_8000, 0x0600_9000, 0, 0, 0]), NOT_FOUND);
         assert_eq!(call(&mut bus, ID_BASE + 2, [1, 0, 0, 0, 0, 0]), NON);
+    }
+
+    #[test]
+    fn large_save_spans_allocation_table_and_reads_legacy_blocks() {
+        let mut bus = Bus::new(Vec::new(), true);
+        init(&mut bus, [0x0600_4000, 0, 0x0600_5000, 0, 0, 0]);
+        let dir = 0x0600_6000;
+        let src = 0x0600_7000;
+        let dst = 0x0600_9000;
+        let data: Vec<_> = (0..1856).map(|i| (i * 13 + 7) as u8).collect();
+        put_bytes(&mut bus, dir, b"LARGE");
+        put_bytes(&mut bus, dir + 28, &1856u32.to_be_bytes());
+        put_bytes(&mut bus, src, &data);
+        assert_eq!(call(&mut bus, ID_BASE + 3, [0, dir, src, 0, 0, 0]), 0);
+        assert_eq!(call(&mut bus, ID_BASE + 4, [0, dir, dst, 0, 0, 0]), 0);
+        assert_eq!(get_bytes(&mut bus, dst, data.len()), data);
+        // Old writes put the payload directly in continuation blocks,
+        // overwriting the part of the list beyond the first block.
+        for (i, chunk) in data.chunks(60).enumerate() {
+            let at = (3 + i) * 64;
+            bus.bram[at..at + 64].fill(0);
+            bus.bram[at + 4..at + 4 + chunk.len()].copy_from_slice(chunk);
+        }
+        assert_eq!(call(&mut bus, ID_BASE + 7, [0, dir, src, 0, 0, 0]), 0);
     }
 
     #[test]

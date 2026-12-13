@@ -173,15 +173,23 @@ impl Gdrom {
         now < self.open_until
     }
 
-    /// The disc type code the drive reports.
-    pub fn disc_type(&self) -> u32 {
+    // The ROM selects its boot protocol from the physical medium. A
+    // rebuilt GD game on a CD still boots from the CD's last session.
+    fn medium(&self) -> u8 {
         match &self.disc {
             Some(d) if d.gd => 0x80,
+            Some(_) => 0x20,
+            None => 0,
+        }
+    }
+
+    /// The disc type code the game sees through the system call.
+    pub fn disc_type(&self) -> u32 {
+        match &self.disc {
             // CD-Rs whose bootstrap names a GD-ROM device are reported as
             // GD-ROMs: their programs (made for GD-ROM) refuse a CD-ROM.
             Some(d) if d.gd_like => 0x80,
-            Some(_) => 0x20,
-            None => 0x00,
+            _ => self.medium() as u32,
         }
     }
 
@@ -262,7 +270,7 @@ impl Gdrom {
             // Sector number register: disc format in the high nibble
             // (0 CD-DA, 1 CD-ROM, 2 CD-ROM XA, 3 CD-I, 8 GD-ROM), drive
             // state in the low one.
-            0x8C => (self.disc_type() as u8 & 0xF0 | self.drive_state()) as u32,
+            0x8C => (self.medium() | self.drive_state()) as u32,
             0x90 => (self.byte_count & 0xFF) as u32,
             0x94 => (self.byte_count >> 8) as u32,
             0x98 => self.drive_sel as u32,
@@ -394,7 +402,7 @@ impl Gdrom {
             0x10 => {
                 // REQ_STAT
                 let st = self.drive_state();
-                let mut r = vec![st, 0x80 | 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                let mut r = vec![st, self.medium(), 0, 0, 0, 0, 0, 0, 0, 0];
                 let fad = self.head;
                 r[5] = (fad >> 16) as u8;
                 r[6] = (fad >> 8) as u8;
@@ -449,17 +457,25 @@ impl Gdrom {
                 }
             }
             0x15 => {
-                // REQ_SES
-                let d = self.disc.as_ref();
-                let lead = d.map(|d| d.leadout() + FAD_OFFSET).unwrap_or(0);
-                let r = vec![
-                    self.drive_state(),
-                    0,
-                    1,
-                    (lead >> 16) as u8,
-                    (lead >> 8) as u8,
-                    lead as u8,
-                ];
+                // REQ_SES 0 returns the session count and lead-out.
+                // A numbered session returns its first track and start FAD.
+                let entry = self.disc.as_ref().and_then(|d| {
+                    if p[2] == 0 {
+                        let count = d.tracks.last()?.session;
+                        Some((count, d.leadout()))
+                    } else {
+                        let first = d.tracks.iter().find(|t| t.session == p[2])?;
+                        Some((first.number, first.lba))
+                    }
+                });
+                let Some((number, lba)) = entry else {
+                    self.status = DRDY | ERR;
+                    self.error = 0x50;
+                    self.interrupt(intc);
+                    return;
+                };
+                let [_, hi, mid, lo] = (lba + FAD_OFFSET).to_be_bytes();
+                let r = vec![self.drive_state(), 0, number, hi, mid, lo];
                 self.send_pio(r, intc);
             }
             0x30 => {

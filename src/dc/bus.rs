@@ -176,6 +176,9 @@ pub struct Sys {
     pub aica: Aica,
     pub maple: Maple,
     pub gd: Gdrom,
+    pub cart: Option<super::arcade::Cart>,
+    pub(super) protected_read: bool,
+    security: super::m2::Stream,
     /// SH-4 clock as of the last scheduler step.
     pub now: u64,
     pub events: Vec<(u64, Ev)>,
@@ -229,6 +232,9 @@ impl Sys {
             aica: Aica::new(),
             maple: Maple::new(),
             gd: Gdrom::new(),
+            cart: None,
+            protected_read: false,
+            security: Default::default(),
             now: 0,
             events: Vec::new(),
             attn: false,
@@ -247,12 +253,21 @@ impl Sys {
     }
 
     #[inline]
+    fn sb_index(&self, off: u32) -> usize {
+        // G1 cartridge DMA enable (0xc14) and Maple enable (0x414)
+        // are independent. Retain the old layout for console snapshots.
+        let index = off as usize >> 2;
+        if self.cart.is_some() && index < self.sb.len() { index } else { index & 0x5ff }
+    }
+
+    #[inline]
     pub fn sb(&self, off: u32) -> u32 {
-        self.sb[(off as usize >> 2) & 0x5FF]
+        self.sb[self.sb_index(off)]
     }
     #[inline]
     pub fn sb_set(&mut self, off: u32, v: u32) {
-        self.sb[(off as usize >> 2) & 0x5FF] = v;
+        let index = self.sb_index(off);
+        self.sb[index] = v;
     }
 
     /// Raise normal interrupt bits now.
@@ -295,17 +310,17 @@ impl Sys {
     // ---- main memory helpers for DMA and the start-up ----
 
     /// A physical / virtual address into main RAM (None if elsewhere).
-    pub fn ram_index(a: u32) -> Option<usize> {
+    pub fn ram_index(&self, a: u32) -> Option<usize> {
         let p = a & 0x1FFF_FFFF;
-        (p >> 26 == 3).then_some((p & 0xFF_FFFF) as usize)
+        (p >> 26 == 3).then_some(p as usize & (self.ram.len() - 1))
     }
 
     pub fn ram_read32(&self, a: u32) -> u32 {
-        Self::ram_index(a).map_or(0, |i| rd32(&self.ram, i & !3))
+        self.ram_index(a).map_or(0, |i| rd32(&self.ram, i & !3))
     }
 
     pub fn ram_write32(&mut self, a: u32, v: u32) {
-        if let Some(i) = Self::ram_index(a) {
+        if let Some(i) = self.ram_index(a) {
             let i = i & !3;
             self.ram.put(i, &v.to_le_bytes());
         }
@@ -313,8 +328,8 @@ impl Sys {
 
     /// Copy bytes to any writable address (RAM, VRAM, wave RAM).
     pub fn write_bytes(&mut self, a: u32, data: &[u8]) {
-        if let Some(i) = Self::ram_index(a)
-            && i + data.len() <= RAM_SIZE
+        if let Some(i) = self.ram_index(a)
+            && i + data.len() <= self.ram.len()
         {
             if !data.is_empty() {
                 self.ram.put(i, data);
@@ -327,8 +342,8 @@ impl Sys {
     }
 
     pub fn read_bytes(&mut self, a: u32, n: usize) -> Vec<u8> {
-        if let Some(i) = Self::ram_index(a)
-            && i + n <= RAM_SIZE
+        if let Some(i) = self.ram_index(a)
+            && i + n <= self.ram.len()
         {
             return self.ram[i..i + n].to_vec();
         }
@@ -528,6 +543,31 @@ impl Sys {
             SB_FFST => 0,
             0x090 => 0, // SB_SFRES (0x005F6890)
             0x400..=0x4FF => self.sb(off),
+            0x800..=0x8FF if self.cart.is_some() => {
+                let cart = self.cart.as_ref().unwrap();
+                let regs = &mut self.sb[0x200..0x240];
+                if off == 0x808 && cart.board == super::arcade::Board::Naomi {
+                    let addr = (regs[0] << 16) | regs[1];
+                    if addr & 0x7fff_ffff == 0x4001_fffe {
+                        if cart.m2_key().is_some() && !self.protected_read
+                            && let Some(data) = self.security.read(&cart.rom)
+                        {
+                            return data as u32;
+                        }
+                        self.protected_read = true;
+                        return 0xffff;
+                    }
+                    let data = cart.pio((addr & 0x0fff_ffff) as usize);
+                    if addr & 0x8000_0000 != 0 {
+                        let next = addr.wrapping_add(2);
+                        regs[0] = next >> 16;
+                        regs[1] = next & 65535;
+                    }
+                    data
+                } else {
+                    regs[((off - 0x800) >> 2) as usize]
+                }
+            }
             0x800..=0x8FF => self.gd.read_reg(a, &mut self.intc),
             _ => self.sb(off),
         }
@@ -560,6 +600,21 @@ impl Sys {
                     // library then lost a block read's completion).
                     let t = self.maple.dma(&mut self.ram, start & 0x1FFF_FFE0);
                     self.schedule(t, Ev::MapleDone);
+                }
+            }
+            0x800..=0x8FF if self.cart.is_some() => {
+                if off == 0x808 && let Some(key) = self.cart.as_ref().and_then(|c| c.m2_key()) {
+                    let port = ((self.sb[0x200] & 0x7fff) << 16) | self.sb[0x201];
+                    self.security.write(port, v as u16, key);
+                }
+                self.sb[(off >> 2) as usize] = v & 65535;
+                if self.cart.as_ref().unwrap().board == super::arcade::Board::Atomiswave {
+                    self.sb[0x202] = match off {
+                        0x800 | 0x804 => 0,
+                        0x80c => 1,
+                        0x810 | 0x814 | 0x818 => 2,
+                        _ => self.sb[0x202],
+                    };
                 }
             }
             0x800..=0x8FF => {
@@ -698,7 +753,11 @@ impl Sys {
     fn gd_dma(&mut self) {
         let dst = self.sb(0xC04) & 0x1FFF_FFE0; // GDSTAR
         let len = self.sb(0xC08); // GDLEN
-        let data = self.gd.take_dma(len as usize, &mut self.intc);
+        let data = if let Some(cart) = &self.cart {
+            cart.transfer(&self.sb[0x200..0x240], (len as usize).min(RAM_SIZE))
+        } else {
+            self.gd.take_dma(len as usize, &mut self.intc)
+        };
         let n = data.len() as u32;
         self.write_bytes(dst, &data);
         self.sb_set(0xCF8, dst.wrapping_add(n)); // GDSTARD
@@ -787,6 +846,7 @@ impl Sys {
         w.bytes(&self.vram);
         w.bytes(&self.flash);
         w.u32s(&self.sb);
+        if self.cart.as_ref().and_then(|c| c.m2_key()).is_some() { self.security.save(w); }
         self.intc.save(w);
         self.pvr.save(w);
         self.aica.save(w);
@@ -816,7 +876,7 @@ impl Sys {
         let ram = r.bytes()?;
         let vram = r.bytes()?;
         let flash = r.bytes()?;
-        if ram.len() != RAM_SIZE || vram.len() != pvr::VRAM_SIZE || flash.len() != FLASH_SIZE {
+        if ram.len() != self.ram.len() || vram.len() != pvr::VRAM_SIZE || flash.len() != FLASH_SIZE {
             return Err("memory sizes".into());
         }
         self.ram.load(&ram);
@@ -831,6 +891,9 @@ impl Sys {
             return Err("system registers".into());
         }
         self.sb = sb;
+        if let Some(key) = self.cart.as_ref().and_then(|c| c.m2_key()) {
+            self.security.load(r, key)?;
+        }
         self.intc.load(r)?;
         self.pvr.load(r)?;
         self.aica.load(r)?;
@@ -876,6 +939,11 @@ impl Ram {
         }
     }
 
+    pub(super) fn expand(&mut self) {
+        self.data.resize(32 << 20, 0);
+        self.ver.resize(self.data.len() >> CODE_PAGE_SHIFT, 0);
+    }
+
     /// Replace the whole contents (savestates); every page changes.
     pub fn load(&mut self, data: &[u8]) {
         self.data.copy_from_slice(data);
@@ -887,7 +955,7 @@ impl Ram {
     /// The write counter of the page holding byte `i`.
     #[inline(always)]
     pub fn version(&self, i: usize) -> u32 {
-        self.ver[(i & (RAM_SIZE - 1)) >> CODE_PAGE_SHIFT]
+        self.ver[(i & (self.data.len() - 1)) >> CODE_PAGE_SHIFT]
     }
 }
 
@@ -930,7 +998,7 @@ impl Bus for Sys {
     #[inline]
     fn read8(&mut self, a: u32) -> u8 {
         match a >> 24 {
-            0x0C..=0x0F => self.ram[(a & 0xFF_FFFF) as usize],
+            0x0C..=0x0F => self.ram[a as usize & (self.ram.len() - 1)],
             0x04..=0x07 => {
                 let i = if a >> 24 & 1 == 0 {
                     (a & pvr::VRAM_MASK) as usize
@@ -951,7 +1019,7 @@ impl Bus for Sys {
     #[inline]
     fn read16(&mut self, a: u32) -> u16 {
         match a >> 24 {
-            0x0C..=0x0F => rd16(&self.ram, (a & 0xFF_FFFF) as usize),
+            0x0C..=0x0F => rd16(&self.ram, a as usize & (self.ram.len() - 1)),
             0x04 | 0x06 => {
                 self.fb_touch((a & pvr::VRAM_MASK) as usize, 2);
                 rd16(&self.vram, (a & pvr::VRAM_MASK) as usize)
@@ -971,7 +1039,7 @@ impl Bus for Sys {
     #[inline]
     fn read32(&mut self, a: u32) -> u32 {
         match a >> 24 {
-            0x0C..=0x0F => rd32(&self.ram, (a & 0xFF_FFFF) as usize),
+            0x0C..=0x0F => rd32(&self.ram, a as usize & (self.ram.len() - 1)),
             0x04 | 0x06 => {
                 self.fb_touch((a & pvr::VRAM_MASK) as usize, 4);
                 rd32(&self.vram, (a & pvr::VRAM_MASK) as usize)
@@ -991,7 +1059,7 @@ impl Bus for Sys {
     #[inline]
     fn write8(&mut self, a: u32, v: u8) {
         match a >> 24 {
-            0x0C..=0x0F => self.ram.put((a & 0xFF_FFFF) as usize, &[v]),
+            0x0C..=0x0F => self.ram.put(a as usize & (self.ram.len() - 1), &[v]),
             0x04 | 0x06 => {
                 self.fb_touch_w((a & pvr::VRAM_MASK) as usize, 1);
                 self.vram.put((a & pvr::VRAM_MASK) as usize, &[v])
@@ -1008,7 +1076,7 @@ impl Bus for Sys {
     #[inline]
     fn write16(&mut self, a: u32, v: u16) {
         match a >> 24 {
-            0x0C..=0x0F => self.ram.put((a & 0xFF_FFFF) as usize, &v.to_le_bytes()),
+            0x0C..=0x0F => self.ram.put(a as usize & (self.ram.len() - 1), &v.to_le_bytes()),
             0x04 | 0x06 => {
                 self.fb_touch_w((a & pvr::VRAM_MASK) as usize, 2);
                 self.vram.put((a & pvr::VRAM_MASK) as usize, &v.to_le_bytes())
@@ -1025,7 +1093,7 @@ impl Bus for Sys {
     #[inline]
     fn write32(&mut self, a: u32, v: u32) {
         match a >> 24 {
-            0x0C..=0x0F => self.ram.put((a & 0xFF_FFFF) as usize, &v.to_le_bytes()),
+            0x0C..=0x0F => self.ram.put(a as usize & (self.ram.len() - 1), &v.to_le_bytes()),
             0x04 | 0x06 => {
                 self.fb_touch_w((a & pvr::VRAM_MASK) as usize, 4);
                 self.vram.put((a & pvr::VRAM_MASK) as usize, &v.to_le_bytes())
@@ -1075,14 +1143,14 @@ impl Bus for Sys {
     #[inline]
     fn fetch16(&mut self, a: u32) -> u16 {
         if a >> 24 >= 0x0C && a >> 24 <= 0x0F {
-            return rd16(&self.ram, (a & 0xFF_FFFF) as usize);
+            return rd16(&self.ram, a as usize & (self.ram.len() - 1));
         }
         self.read16(a)
     }
 
     #[inline(always)]
     fn code_version(&self, a: u32) -> Option<u32> {
-        (a >> 26 == 3).then(|| self.ram.version((a & 0xFF_FFFF) as usize))
+        (a >> 26 == 3).then(|| self.ram.version(a as usize & (self.ram.len() - 1)))
     }
     fn jit_ram(&mut self) -> Option<aruangen_sh4::JitRam> {
         Some(aruangen_sh4::JitRam {
@@ -1090,7 +1158,7 @@ impl Bus for Sys {
             ver: self.ram.ver.as_mut_ptr(),
             area_mask: 0x1C00_0000,
             area_val: 0x0C00_0000,
-            off_mask: 0xFF_FFFF,
+            off_mask: self.ram.len() as u32 - 1,
         })
     }
 
@@ -1188,11 +1256,12 @@ impl Sys {
             }
             0x005F_6800..=0x005F_7FFF => self.sb_read(a & !3) >> ((a & 3) * 8),
             0x005F_8000..=0x005F_9FFF => self.pvr_read(a & !3) >> ((a & 3) * 8),
+            0x0060_0280 if self.cart.is_some() => 0xf ^ u32::from(self.maple.pads[0].lt >= 128),
             0x0060_0000..=0x0060_07FF => 0, // modem: none
             0x0070_0000..=0x0070_7FFF => self.aica.read_reg(a, size),
             0x0071_0000..=0x0071_000B => self.aica.read_rtc(a),
-            0x0080_0000..=0x009F_FFFF => {
-                let i = (a & 0x1F_FFFF) as usize;
+            0x0080_0000..=0x00FF_FFFF if a < 0x0080_0000 + self.aica.wave.len() as u32 => {
+                let i = a as usize & (self.aica.wave.len() - 1);
                 match size {
                     1 => self.aica.wave[i] as u32,
                     2 => rd16(&self.aica.wave, i) as u32,
@@ -1212,6 +1281,13 @@ impl Sys {
         }
         match a {
             0x0020_0000..=0x0021_FFFF => {
+                if self.cart.is_some() {
+                    let i = (a & 0x1ffff) as usize;
+                    let count = (size as usize).min(self.flash.len() - i);
+                    self.flash[i..i+count].copy_from_slice(&v.to_le_bytes()[..count]);
+                    self.flash_dirty = true;
+                    return;
+                }
                 // The flash takes program commands; plain writes are ignored
                 // here (programs go through the system calls), except under
                 // the real boot ROM, which programs the chip itself.
@@ -1231,7 +1307,7 @@ impl Sys {
                     self.sb_write(a, v)
                 } else {
                     // Byte / word writes to the drive's ATA registers.
-                    if (0x005F_7000..0x005F_7100).contains(&a) {
+                    if self.cart.is_none() && (0x005F_7000..0x005F_7100).contains(&a) {
                         self.gd.write_reg(a, v, &mut self.intc);
                         self.attn = true;
                     } else {
@@ -1242,8 +1318,8 @@ impl Sys {
             0x005F_8000..=0x005F_9FFF => self.pvr_write(a & !3, v),
             0x0070_0000..=0x0070_7FFF => self.aica.write_reg(a, v, size),
             0x0071_0000..=0x0071_000B => self.aica.write_rtc(a, v),
-            0x0080_0000..=0x009F_FFFF => {
-                let i = (a & 0x1F_FFFF) as usize;
+            0x0080_0000..=0x00FF_FFFF if a < 0x0080_0000 + self.aica.wave.len() as u32 => {
+                let i = a as usize & (self.aica.wave.len() - 1);
                 match size {
                     1 => self.aica.wave[i] = v as u8,
                     2 => self.aica.wave[i..i + 2].copy_from_slice(&(v as u16).to_le_bytes()),

@@ -518,6 +518,25 @@ fn aica_level(w8: u32, w9: u32, w10: u32) -> i32 {
 }
 
 #[test]
+fn aica_hot_mix_preserves_peak_order_without_hard_clipping() {
+    let mut a = Aica::new();
+    for i in 0..64 {
+        a.wave[0x1000 + i * 2..0x1002 + i * 2].copy_from_slice(&20000i16.to_le_bytes());
+    }
+    a.write_reg(0x0070_2800, 15, 2);
+    let mut last = 0;
+    for ch in 0..3 {
+        for (off, value) in [(4, 0x1000), (12, 63), (16, 31), (20, 0x3c1f), (36, 0xf00), (0, 0xc200)] {
+            a.write_reg(0x0070_0000 + ch * 128 + off, value, 2);
+        }
+        a.sync(SH4_PER_SAMPLE * (ch as u64 + 1) * 200);
+        let sample = a.audio[a.audio.len() - 2];
+        assert!(sample > last && sample < i16::MAX, "{sample}");
+        last = sample;
+    }
+}
+
+#[test]
 fn aica_total_level_is_the_high_byte_of_slot_word_10() {
     // Full level: 16000 through DISDL F, centre pan.
     let full = aica_level(0, 0xF << 8, 0x0004);
@@ -718,6 +737,17 @@ fn aica_loop_pass_ends_before_the_sample_at_lea() {
         assert_eq!(out[i], out[i + 8], "period at {i}: {out:?}");
     }
     assert!(out[8..16].iter().any(|&s| s >= 7900), "{out:?}");
+}
+
+#[test]
+fn aica_full_stream_ring_includes_the_last_byte() {
+    // The highest even end address of a 32 KiB ADPCM ring points at
+    // its last byte. Both codes must reach the continuous predictor.
+    let mut a = Aica::new();
+    a.wave[0x1000..0x9000].fill(0x80);
+    a.wave[0x8fff] = 0x77;
+    let out = aica_ring(&mut a, 3, 0xfffe, 65540);
+    assert!(out[65537] > 400, "{:?}", &out[65532..]);
 }
 
 #[test]

@@ -93,6 +93,7 @@ pub const MAPLE_WORD_CLOCKS: u64 = 3200;
 const MAPLE_TURNAROUND_WORDS: u64 = 2;
 
 pub struct Maple {
+    pub(super) bridge: Option<super::jvs::Bridge>,
     pub pads: [Pad; 4],
     /// Ports with a controller.
     pub connected: [bool; 4],
@@ -112,13 +113,13 @@ impl Default for Maple {
     }
 }
 
-fn put32<M: super::pvr::VramWrite + ?Sized>(ram: &mut M, a: u32, v: u32) {
-    let i = (a & 0xFF_FFFC) as usize;
+fn put32<M: super::pvr::VramWrite + std::ops::Deref<Target = [u8]> + ?Sized>(ram: &mut M, a: u32, v: u32) {
+    let i = a as usize & (ram.len() - 4);
     ram.put(i, &v.to_le_bytes());
 }
 
 fn get32(ram: &[u8], a: u32) -> u32 {
-    let i = (a & 0xFF_FFFC) as usize;
+    let i = a as usize & (ram.len() - 4);
     u32::from_le_bytes(ram[i..i + 4].try_into().unwrap())
 }
 
@@ -135,6 +136,7 @@ fn ascii(dst: &mut Vec<u32>, s: &str, len: usize) {
 impl Maple {
     pub fn new() -> Maple {
         Maple {
+            bridge: None,
             pads: [Pad::default(); 4],
             connected: [true, true, false, false],
             vmu: [Some(formatted_vmu()), None, None, None],
@@ -199,6 +201,10 @@ impl Maple {
         let dest = (hdr >> 8) & 0xFF;
         let src = (hdr >> 16) & 0xFF;
         let data = &frame[1..];
+        if let Some(io) = &mut self.bridge {
+            if port != 0 { return None; }
+            return io.command(cmd, src, dest, data, self.pads[0]);
+        }
         let unit = dest & 0x3F;
         if unit & 0x1F != 0 && self.log.len() < 200 {
             let func = data.first().copied().unwrap_or(0);
@@ -378,6 +384,7 @@ impl Maple {
     }
 
     pub fn save(&self, w: &mut Writer) {
+        if let Some(io) = &self.bridge { io.save(w); }
         for v in &self.vmu {
             w.bool(v.is_some());
             if let Some(m) = v {
@@ -387,6 +394,7 @@ impl Maple {
     }
 
     pub fn load(&mut self, r: &mut Reader) -> Result<()> {
+        if let Some(io) = &mut self.bridge { io.load(r)?; }
         for v in self.vmu.iter_mut() {
             *v = if r.bool()? {
                 Some(r.bytes()?.to_vec())

@@ -525,14 +525,14 @@ impl Aica {
         let pcms = (r0 >> 7) & 3;
         match pcms {
             0 => {
-                let a = (sa + n as usize * 2) & (WAVE_SIZE - 2);
+                let a = (sa + n as usize * 2) & (self.wave.len() - 2);
                 i16::from_le_bytes([self.wave[a], self.wave[a + 1]]) as i32
             }
-            1 => (self.wave[(sa + n as usize) & (WAVE_SIZE - 1)] as i8 as i32) << 8,
+            1 => (self.wave[(sa + n as usize) & (self.wave.len() - 1)] as i8 as i32) << 8,
             _ => {
                 // ADPCM decodes sequentially: step the decoder to `n`.
                 let c = &mut self.ch[ch];
-                let b = self.wave[(sa + n as usize / 2) & (WAVE_SIZE - 1)];
+                let b = self.wave[(sa + n as usize / 2) & (self.wave.len() - 1)];
                 let nib = if n & 1 == 0 { b & 15 } else { b >> 4 } as i32;
                 let (mut x, mut step) = c.adpcm;
                 let mag = nib & 7;
@@ -556,6 +556,15 @@ impl Aica {
         let looping = r0 & 0x200 != 0;
         let lsa = self.cr(i, 2);
         let lea = self.cr(i, 3);
+        // A 32 KiB streaming ADPCM ring needs an exclusive end of
+        // 65536, which does not fit in LEA. With the last byte address
+        // (0xfffe) both nibbles still belong to the stream. Skipping
+        // them throws off the running step size after every wrap.
+        let lea = if looping && pcms == 3 && lsa == 0 && lea == 0xfffe {
+            0x10000
+        } else {
+            lea
+        };
         let r6 = self.cr(i, 6);
         let mut oct = (((r6 >> 11) & 15) as i32) << 28 >> 28;
         if pcms >= 2 {
@@ -806,8 +815,17 @@ impl Aica {
             l = m;
             r = m;
         }
-        let out_l = (l * mv).clamp(-32768.0, 32767.0) as i16;
-        let out_r = (r * mv).clamp(-32768.0, 32767.0) as i16;
+        // A linked soft knee keeps the stereo balance on loud peaks.
+        // Leave quiet passages and the DSP's internal signal untouched.
+        let peak = l.abs().max(r.abs()) * mv;
+        let gain = if peak > 24576.0 {
+            let over = peak - 24576.0;
+            mv * (24576.0 + 8191.0 * over / (8191.0 + over)) / peak
+        } else {
+            mv
+        };
+        let out_l = (l * gain) as i16;
+        let out_r = (r * gain) as i16;
         self.audio.push(out_l);
         self.audio.push(out_r);
         self.samples += 1;
@@ -880,7 +898,7 @@ impl Aica {
     pub fn load(&mut self, r: &mut Reader) -> Result<()> {
         let wave = r.bytes()?;
         let regs = r.bytes()?;
-        if wave.len() != WAVE_SIZE || regs.len() != 0x8000 {
+        if wave.len() != self.wave.len() || regs.len() != 0x8000 {
             return Err("AICA state sizes".into());
         }
         self.wave = wave.to_vec();
@@ -934,14 +952,14 @@ struct ArmBus<'a> {
 impl aruangen_arm7::Bus for ArmBus<'_> {
     fn read8(&mut self, a: u32) -> u8 {
         if a & 0x0080_0000 == 0 {
-            self.aica.wave[(a & 0x1F_FFFF) as usize]
+            self.aica.wave[a as usize & (self.aica.wave.len() - 1)]
         } else {
             self.aica.read_reg(a, 1) as u8
         }
     }
     fn read16(&mut self, a: u32) -> u16 {
         if a & 0x0080_0000 == 0 {
-            let i = (a & 0x1F_FFFE) as usize;
+            let i = a as usize & (self.aica.wave.len() - 2);
             u16::from_le_bytes([self.aica.wave[i], self.aica.wave[i + 1]])
         } else {
             self.aica.read_reg(a, 2) as u16
@@ -949,7 +967,7 @@ impl aruangen_arm7::Bus for ArmBus<'_> {
     }
     fn read32(&mut self, a: u32) -> u32 {
         if a & 0x0080_0000 == 0 {
-            let i = (a & 0x1F_FFFC) as usize;
+            let i = a as usize & (self.aica.wave.len() - 4);
             u32::from_le_bytes(self.aica.wave[i..i + 4].try_into().unwrap())
         } else {
             let lo = self.aica.read_reg(a, 2);
@@ -959,14 +977,15 @@ impl aruangen_arm7::Bus for ArmBus<'_> {
     }
     fn write8(&mut self, a: u32, v: u8) {
         if a & 0x0080_0000 == 0 {
-            self.aica.wave[(a & 0x1F_FFFF) as usize] = v;
+            let i = a as usize & (self.aica.wave.len() - 1);
+            self.aica.wave[i] = v;
         } else {
             self.aica.write_reg(a, v as u32, 1);
         }
     }
     fn write16(&mut self, a: u32, v: u16) {
         if a & 0x0080_0000 == 0 {
-            let i = (a & 0x1F_FFFE) as usize;
+            let i = a as usize & (self.aica.wave.len() - 2);
             self.aica.wave[i..i + 2].copy_from_slice(&v.to_le_bytes());
         } else {
             self.aica.write_reg(a, v as u32, 2);
@@ -974,7 +993,7 @@ impl aruangen_arm7::Bus for ArmBus<'_> {
     }
     fn write32(&mut self, a: u32, v: u32) {
         if a & 0x0080_0000 == 0 {
-            let i = (a & 0x1F_FFFC) as usize;
+            let i = a as usize & (self.aica.wave.len() - 4);
             self.aica.wave[i..i + 4].copy_from_slice(&v.to_le_bytes());
         } else {
             self.aica.write_reg(a, v, 4);

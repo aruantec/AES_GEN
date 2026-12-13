@@ -47,6 +47,31 @@ const READ_SECTOR_CLOCKS: u64 = 20_000;
 const SB_GDSTARD: u32 = 0xCF8;
 const SB_GDLEND: u32 = 0xCFC;
 
+// Once the BIOS has loaded the disc and the second bootstrap starts,
+// use the built-in GD service. The real drive init otherwise retries
+// its packet handshake and returns to the menu. Leave the other BIOS
+// services (including flash and font) and the ROM itself alone.
+pub(super) fn handoff_drive(sys: &mut Sys) {
+    if !sys.gd.region_free || &sys.ram[0x8000..0x8010] != b"SEGA SEGAKATANA " {
+        return;
+    }
+    sys.hle_base = STUB_BASE;
+    for n in [S_GDROM, S_GDROM2, S_CALLBACK_RET] {
+        sys.write_bytes(stub_addr(n), &stub_op(n).to_le_bytes());
+    }
+    sys.ram_write32(0x8C00_00BC, stub_addr(S_GDROM));
+    sys.ram_write32(0x8C00_00C0, stub_addr(S_GDROM2));
+}
+
+pub(super) fn restore_drive(sys: &mut Sys) {
+    if sys.bios_mode {
+        let installed = [S_GDROM, S_GDROM2, S_CALLBACK_RET]
+            .into_iter()
+            .all(|n| sys.ram_read32(stub_addr(n)) as u16 == stub_op(n));
+        sys.hle_base = if installed { STUB_BASE } else { u32::MAX };
+    }
+}
+
 fn stub_addr(n: u32) -> u32 {
     STUB_BASE + n * 0x10
 }
@@ -54,6 +79,12 @@ fn stub_addr(n: u32) -> u32 {
 /// The undefined opcode used as the stub's trap (0000 nnnn mmmm 0001).
 fn stub_op(n: u32) -> u16 {
     0x0001 | ((n as u16 & 0xFF) << 4)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrivePoll {
+    Command(u32, u32),
+    Drive(u32, u32),
 }
 
 #[derive(Default, Clone)]
@@ -68,7 +99,8 @@ pub struct Hle {
     pub exited: bool,
     pub calls: u64,
     /// Last few system calls (for the debug report).
-    pub log: Vec<String>,
+    pub log: std::collections::VecDeque<String>,
+    last_poll: Option<DrivePoll>,
     /// SH-4 clock of the call being handled (log time stamps).
     pub clock: u64,
     /// System calls nothing here answers, each listed once (the debug
@@ -217,6 +249,14 @@ pub fn build_flash(region: Region, pal: bool) -> Vec<u8> {
     f
 }
 
+/// IP.BIN peripherals field: bit 4 advertises VGA box support.
+pub(super) fn supports_vga(ip: &[u8]) -> bool {
+    let periph = ip[0x38..0x3F]
+        .iter()
+        .fold(0u32, |a, &c| a << 4 | (c as char).to_digit(16).unwrap_or(0));
+    periph & 0x10 != 0
+}
+
 impl Hle {
     /// Prepare RAM, vectors and the CPU to run the disc's bootstrap.
     pub fn boot(&mut self, cpu: &mut Sh4, sys: &mut Sys) -> std::result::Result<(), String> {
@@ -237,11 +277,7 @@ impl Hle {
         }
         let region = region_from_ip(&ip);
         let pal = region == Region::Europe && !ip[0x30..0x38].contains(&b'U');
-        // Peripherals field: bit 4 = the program supports the VGA box.
-        let periph = ip[0x38..0x3F]
-            .iter()
-            .fold(0u32, |a, &c| a << 4 | (c as char).to_digit(16).unwrap_or(0));
-        let vga = periph & 0x10 != 0;
+        let vga = supports_vga(&ip);
         sys.cable = if vga { CABLE_VGA } else { CABLE_RGB };
         sys.flash = build_flash(region, false);
         let _ = pal;
@@ -249,6 +285,11 @@ impl Hle {
         sys.write_bytes(0x8C00_8000, &ip);
         sys.write_bytes(0x8C01_0000, &prog);
 
+        self.setup(cpu, sys, vga);
+        Ok(())
+    }
+
+    pub(super) fn setup(&mut self, cpu: &mut Sh4, sys: &mut Sys, vga: bool) {
         // System-call vectors and stubs.
         sys.hle_base = STUB_BASE;
         for n in 0..8 {
@@ -303,7 +344,6 @@ impl Hle {
         // CD audio (mixer inputs 16 / 17) at full level, left / right.
         sys.aica.write_reg(0x0070_2040, 0x0F1F, 2);
         sys.aica.write_reg(0x0070_2044, 0x0F0F, 2);
-        Ok(())
     }
 
     /// The block the SYSINFO calls read (0x8C000068-0x8C00007F).
@@ -316,13 +356,28 @@ impl Hle {
         sys.write_bytes(0x8C00_0070, &rest);
     }
 
+    // A loading loop can check one request millions of times. Keep
+    // counting each call but format only changes to the status line.
+    fn log_poll(&mut self, poll: DrivePoll) {
+        if self.last_poll == Some(poll) {
+            self.calls += 1;
+            return;
+        }
+        self.log(match poll {
+            DrivePoll::Command(id, ret) => format!("GD_CHECK id {id} -> {ret}"),
+            DrivePoll::Drive(st, ty) => format!("GD_DRIVE -> {st} {ty:X}"),
+        });
+        self.last_poll = Some(poll);
+    }
+
     fn log(&mut self, s: String) {
+        self.last_poll = None;
         self.calls += 1;
         if self.log.len() >= 4000 {
-            self.log.remove(0);
+            self.log.pop_front();
         }
         // Time stamp in frames of 60 Hz (3,333,333 SH-4 clocks).
-        self.log.push(format!("[{:7.1}] {s}", self.clock as f64 / 3_333_333.0));
+        self.log.push_back(format!("[{:7.1}] {s}", self.clock as f64 / 3_333_333.0));
     }
 
     /// Note a call that is not implemented (once per kind).
@@ -345,6 +400,10 @@ impl Hle {
         let _ = pc;
         self.clock = cpu.cycles;
         match n {
+            0x40..=0x5f if sys.maple.bridge.is_some() => {
+                let value = super::jvs::credit_service(sys, n - 0x40, r4, r5, r6, r7, cpu.r[15]);
+                Self::ret(cpu, value);
+            }
             S_SYSINFO => {
                 match r7 {
                     0 => {
@@ -626,7 +685,7 @@ impl Hle {
                 for (k, v) in st.iter().enumerate() {
                     sys.ram_write32(r5 + k as u32 * 4, *v);
                 }
-                self.log(format!("GD_CHECK id {r4} -> {ret}"));
+                self.log_poll(DrivePoll::Command(r4, ret));
                 Self::ret(cpu, ret);
             }
             2 => Self::ret(cpu, 0), // MAINLOOP
@@ -659,7 +718,7 @@ impl Hle {
                 }
                 sys.ram_write32(r4, st);
                 sys.ram_write32(r4 + 4, ty);
-                self.log(format!("GD_DRIVE -> {st} {ty:X}"));
+                self.log_poll(DrivePoll::Drive(st, ty));
                 Self::ret(cpu, 0);
             }
             5 => {
@@ -957,6 +1016,7 @@ impl Hle {
         self.callback_pr = r.u32()?;
         self.callback_r0 = r.u32()?;
         self.exited = r.bool()?;
+        self.last_poll = None;
         Ok(())
     }
 }
@@ -978,6 +1038,24 @@ mod tests {
         std::fs::write(dir.join("track01.iso"), data).unwrap();
         std::fs::write(dir.join("disc.gdi"), "1\n1 0 4 2048 track01.iso 0\n").unwrap();
         Disc::open(&dir.join("disc.gdi")).unwrap()
+    }
+
+    #[test]
+    fn repeated_drive_polls_count_without_evicting_useful_history() {
+        let mut sys = Sys::new();
+        let mut cpu = Sh4::new();
+        let mut hle = Hle::default();
+        for _ in 0..5000 {
+            hle.gdrom_call(&mut cpu, &mut sys, 42, 0x8C01_0100, 1);
+            assert_eq!(cpu.r[0], 0);
+        }
+        assert_eq!(hle.calls, 5000);
+        assert_eq!(hle.log.len(), 1);
+        hle.gdrom_call(&mut cpu, &mut sys, 43, 0x8C01_0100, 1);
+        assert_eq!(hle.log.len(), 2);
+        hle.log("intervening call".into());
+        hle.gdrom_call(&mut cpu, &mut sys, 43, 0x8C01_0100, 1);
+        assert_eq!(hle.log.len(), 4);
     }
 
     #[test]

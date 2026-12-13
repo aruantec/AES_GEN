@@ -171,8 +171,10 @@ impl Cart {
     }
 
     /// Wait states of an access (the bus's A-bus estimate).
-    pub fn wait(&self, _a: u32) -> u32 {
-        16
+    pub fn wait(&self, a: u32) -> u32 {
+        // The bus splits longwords into two 16-bit cycles. Extended
+        // RAM costs roughly four times high work RAM (2 per long).
+        if self.dram(a & 0x07FF_FFFF).is_some() { 4 } else { 16 }
     }
 
     pub fn read8(&mut self, a: u32) -> u8 {

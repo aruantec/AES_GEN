@@ -157,9 +157,14 @@ mod tests {
     /// A one-track disc in the high-density area whose first sector is
     /// a bootstrap header (IP.BIN), 32 sectors.
     fn stub_disc(tag: &str) -> Disc {
+        stub_disc_with_peripherals(tag, b"0000000")
+    }
+
+    fn stub_disc_with_peripherals(tag: &str, peripherals: &[u8; 7]) -> Disc {
         let dir = temp_dir(tag);
         let mut data = vec![0u8; 32 * 2048];
         data[..16].copy_from_slice(b"SEGA SEGAKATANA ");
+        data[0x38..0x3F].copy_from_slice(peripherals);
         data[0x80..0x84].copy_from_slice(b"STUB");
         for (i, b) in data.iter_mut().enumerate().skip(2048) {
             *b = (i / 2048) as u8;
@@ -294,6 +299,104 @@ mod tests {
         assert!(dc.take_flash_dirty());
         assert!(!dc.take_flash_dirty());
         assert_eq!(dc.sys.ram_read32(0x8C00_1000), 0x1234, "ran to the end");
+    }
+
+    #[test]
+    fn real_bios_hands_the_disc_program_a_working_drive() {
+        let bios = Bios::new(vec![0; ROM_SIZE], vec![0xFF; FLASH_SIZE]).unwrap();
+        let mut dc = Dreamcast::with_disc_and_bios(stub_disc("drive"), bios).unwrap();
+        dc.sys.write_bytes(0x8C00_8000, b"SEGA SEGAKATANA ");
+        dc.sys.ram_write32(0x8C00_00BC, 0x8C00_1234);
+        dc.sys.ram_write32(0x8C00_00B8, 0x8C00_5678);
+        // A synthetic disc program looping in RAM (bra . / nop).
+        dc.sys.ram_write32(0x8C01_0000, 0x0009_AFFE);
+        dc.cpu.pc = 0x8C01_0000;
+        dc.sys.gd.reads = 17;
+        dc.set_region_free(false);
+        dc.run_clocks(1000);
+        assert_eq!(dc.sys.ram_read32(0x8C00_00BC), 0x8C00_1234);
+        dc.set_region_free(true);
+        dc.run_clocks(1000);
+        assert_eq!(dc.sys.ram_read32(0x8C00_00B8), 0x8C00_5678);
+        let state = dc.save_state();
+        dc.reset();
+        dc.load_state(&state).unwrap();
+        for vec in [0x8C00_00BC, 0x8C00_00C0] {
+            let addr = dc.sys.ram_read32(vec);
+            let op = dc.sys.fetch16(addr & 0x1FFF_FFFF);
+            assert!(dc.sys.undefined(addr, op), "game drive vector {vec:X}");
+        }
+    }
+
+    #[test]
+    fn real_bios_cd_uses_vga_only_when_advertised() {
+        use crate::dc::bus::{CABLE_RGB, CABLE_VGA};
+        for (tag, flags, expected) in [
+            ("vga", b"07BBA10", CABLE_VGA),
+            ("rgb", b"07BBA00", CABLE_RGB),
+        ] {
+            let mut disc = stub_disc_with_peripherals(tag, flags);
+            disc.gd = false;
+            let bios = Bios::new(vec![0; ROM_SIZE], vec![0xFF; FLASH_SIZE]).unwrap();
+            let dc = Dreamcast::with_disc_and_bios(disc, bios).unwrap();
+            assert_eq!(dc.sys.cable, expected);
+        }
+    }
+
+    fn multisession_cd(tag: &str) -> Disc {
+        let mut d = stub_disc(tag);
+        d.gd = false;
+        d.gd_like = true;
+        let data = &mut d.tracks[0];
+        data.number = 2;
+        data.lba = 11702;
+        let mut audio = data.clone();
+        audio.number = 1;
+        audio.session = 1;
+        audio.audio = true;
+        audio.lba = 0;
+        d.tracks.insert(0, audio);
+        d
+    }
+
+    #[test]
+    fn real_bios_cd_session_locates_the_bootstrap() {
+        let mut sys = Sys::new();
+        sys.bios_mode = true;
+        sys.gd.disc = Some(multisession_cd("sessions"));
+        assert_eq!(sys.gd.disc_type(), 0x80, "game expects GD-ROM");
+        assert_eq!(sys.read8(0x005F_708C) & 0xF0, 0x20, "physical CD-ROM XA");
+        let mut session = |id: u8| {
+            sys.write8(0x005F_709C, 0xA0);
+            for word in [0x15, id as u16, 6, 0, 0, 0] {
+                sys.write16(0x005F_7080, word);
+            }
+            let mut r = [0; 6];
+            for pair in r.chunks_exact_mut(2) {
+                pair.copy_from_slice(&sys.read16(0x005F_7080).to_le_bytes());
+            }
+            (r[2], u32::from_be_bytes([0, r[3], r[4], r[5]]))
+        };
+        assert_eq!(session(0), (2, 11702 + 32 + 150));
+        assert_eq!(session(1), (1, 150));
+        let (track, fad) = session(2);
+        assert_eq!((track, fad), (2, 11702 + 150));
+        assert_eq!(&sys.gd.read_sectors(fad, 1).unwrap()[..16], b"SEGA SEGAKATANA ");
+    }
+
+    #[test]
+    fn real_bios_cd_keeps_the_drive_during_loading() {
+        let bios = Bios::new(vec![0; ROM_SIZE], vec![0xFF; FLASH_SIZE]).unwrap();
+        let mut dc = Dreamcast::with_disc_and_bios(multisession_cd("loader"), bios).unwrap();
+        dc.sys.write_bytes(0x8C00_8000, b"SEGA SEGAKATANA ");
+        dc.sys.gd.reads = 100;
+        dc.sys.ram_write32(0x8C00_00BC, 0x8C00_1234);
+        for pc in [0x8CF0_0000, 0x8C01_0000] {
+            dc.sys.ram_write32(pc, 0x0009_AFFE); // bra . / nop
+            dc.cpu.pc = pc;
+            dc.run_clocks(1000);
+            assert_eq!(dc.sys.ram_read32(0x8C00_00BC) == 0x8C00_1234, pc == 0x8CF0_0000);
+        }
     }
 
     #[test]

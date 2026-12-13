@@ -12,6 +12,7 @@
 //! Memory in port A).
 
 pub mod aica;
+pub mod arcade;
 pub mod bios;
 pub mod bus;
 pub mod disc;
@@ -19,6 +20,9 @@ pub mod font;
 pub mod gdrom;
 pub mod hle;
 pub mod holly;
+mod jvs;
+mod m2;
+mod m2_tables;
 pub mod maple;
 pub mod pvr;
 
@@ -183,6 +187,7 @@ impl Dreamcast {
         let title = String::from_utf8_lossy(&ip[0x80..0x100]).trim().to_string();
         let product = String::from_utf8_lossy(&ip[0x40..0x4A]).trim().to_string();
         let mut sys = Sys::new();
+        let cd = !disc.gd;
         sys.gd.disc = Some(disc);
         let mut cpu = Sh4::new();
         cpu.set_jit(!forced_interpreter());
@@ -197,7 +202,9 @@ impl Dreamcast {
                 // Games of every region boot (the console's own region
                 // check sees a bootstrap made for all of them).
                 sys.gd.region_free = true;
-                sys.cable = bus::CABLE_RGB;
+                // Rebuilt CDs can rely on progressive output (Soul
+                // Calibur's interlaced picture is vertically clipped).
+                sys.cable = if cd && hle::supports_vga(&ip) { bus::CABLE_VGA } else { bus::CABLE_RGB };
                 Some(std::sync::Arc::new(b.boot))
             }
             None => {
@@ -205,6 +212,66 @@ impl Dreamcast {
                 None
             }
         };
+        Self::assemble(cpu, sys, hle, title, product, boot_rom)
+    }
+
+    /// A protected data port requires a decryption device absent on
+    /// plain ROM boards. Let the host explain an unsupported board.
+    pub fn cartridge_error(&self) -> Option<String> {
+        self.sys.protected_read.then(|| format!(
+            "{} uses an unknown NAOMI cartridge key or unsupported security stream.",
+            self.title
+        ))
+    }
+
+    pub fn from_cart(cart: arcade::Cart) -> Result<Self, String> {
+        let mut sys = Sys::new();
+        let mut cpu = Sh4::new();
+        cpu.set_jit(!forced_interpreter());
+        let mut hle = hle::Hle::default();
+        sys.cable = bus::CABLE_VGA;
+        sys.flash = hle::build_flash(hle::Region::Japan, false);
+        hle.setup(&mut cpu, &mut sys, true);
+        sys.flash.fill(0xff);
+        sys.maple.vmu.fill(None);
+        sys.aica.wave.resize(8 << 20, 0);
+        if cart.board == arcade::Board::Naomi {
+            sys.ram.expand();
+            sys.maple.bridge = Some(Default::default());
+            // Board identity fields read by the application at power-on.
+            let maker = b"COPYRIGHT (C)SEGA ENTERPRISES,LTD.\01998 All rights reserved by SEGA ENTERPRISES,LTD.\0";
+            sys.rom[0x1ffd00..0x1ffd60].fill(0xff);
+            sys.rom[0x1ffd00..0x1ffd00 + maker.len()].copy_from_slice(maker);
+            sys.rom[0x1ffd60..0x1ffd6e].copy_from_slice(b"NAOMI BOOT ROM");
+            // External IRQ n has a callback at VBR + 0x200 + 4*n.
+            // Save PR, MAC and volatile registers, call the handler and RTE.
+            let mut ops = vec![0x4f22u16, 0x4f02, 0x4f12];
+            for r in 0..8 { ops.push(0x2f06 | r << 4); }
+            // INTEVT = 0x200 + n*32. Load the pointer at 0x1c0 + INTEVT/8.
+            ops.extend([0xd00c, 0x6002, 0x4009, 0x4001, 0xd10b, 0x001e, 0x400b, 9]);
+            for r in (0..8).rev() { ops.push(0x60f6 | r << 8); }
+            ops.extend([0x4f16, 0x4f06, 0x4f26, 0x002b, 9]);
+            for (i, op) in ops.iter().enumerate() {
+                sys.write_bytes(0x0c00_0600 + i as u32*2, &op.to_le_bytes());
+            }
+            sys.ram_write32(0x0c00_0648, 0xff00_0028);
+            sys.ram_write32(0x0c00_064c, 0x0c00_01c0);
+            // Game startup copies the arcade service table to AC018000.
+            for i in 0..32 {
+                let entry = hle::STUB_BASE + 0x100 + i * 4;
+                sys.ram_write32(0x0c01_8000 + i * 4, entry);
+                sys.ram_write32(entry, 0x0009_0001 | ((0x40 + i) << 4));
+            }
+        }
+        let (title, pc) = cart.boot(&mut sys)?;
+        cpu.pc = pc;
+        let product = format!("{:?}-{:016x}", cart.board, cart.id);
+        sys.cart = Some(cart);
+        Self::assemble(cpu, sys, hle, title, product, None)
+    }
+
+    fn assemble(cpu: Sh4, sys: Sys, hle: hle::Hle, title: String, product: String,
+                boot_rom: Option<std::sync::Arc<Vec<u8>>>) -> Result<Self, String> {
         let mut dc = Dreamcast {
             cpu,
             sys,
@@ -405,6 +472,10 @@ impl Dreamcast {
         if self.boot_rom.is_some() || data.len() != self.sys.flash.len() {
             return;
         }
+        if self.sys.cart.is_some() {
+            self.sys.flash.copy_from_slice(data);
+            return;
+        }
         let (off, size) = hle::FLASH_PARTS[0];
         let factory = self.sys.flash[off as usize..(off + size) as usize].to_vec();
         self.sys.flash.copy_from_slice(data);
@@ -413,6 +484,15 @@ impl Dreamcast {
 
     /// Reset: the program starts over from the disc.
     pub fn reset(&mut self) {
+        if let Some(cart) = self.sys.cart.clone() {
+            if let Ok(mut fresh) = Self::from_cart(cart) {
+                fresh.sys.aica.rtc = self.sys.aica.rtc;
+                fresh.sys.flash.clone_from(&self.sys.flash);
+                fresh.sys.flash_dirty = self.sys.flash_dirty;
+                *self = fresh;
+            }
+            return;
+        }
         let disc = self.sys.gd.disc.take();
         let vmu = self.sys.maple.vmu.clone();
         let bios = self.boot_rom.as_ref().map(|b| bios::Bios {
@@ -459,6 +539,16 @@ impl Dreamcast {
                 let t = std::time::Instant::now();
                 self.cpu.run(&mut self.sys, until);
                 self.prof.sh4 += ns(t);
+            }
+            if self.sys.bios_mode && self.sys.hle_base == u32::MAX && self.sys.gd.reads > 16 {
+                // The CD loader runs in high RAM while its drive request
+                // is still active. Wait for the second bootstrap or the
+                // first 16 KiB of the loaded program before taking over.
+                let cd = self.sys.gd.disc.as_ref().is_some_and(|d| !d.gd);
+                let end = if cd { 0x0C01_4000 } else { 0x0D00_0000 };
+                if (0x0C00_B800..end).contains(&(self.cpu.pc & 0x1FFF_FFFF)) {
+                    hle::handoff_drive(&mut self.sys);
+                }
             }
             self.sys.now = self.cpu.cycles;
             if let Some((pc, op)) = self.sys.trap.take() {
@@ -955,6 +1045,12 @@ impl Dreamcast {
 
     /// A savestate; it carries the frame on screen.
     pub fn save_state(&mut self) -> Vec<u8> {
+        self.capture_state().finish()
+    }
+
+    /// Take a coherent snapshot at a frame boundary. The caller can
+    /// encode its picture and finish the file on another thread.
+    pub fn capture_state(&mut self) -> StateCapture {
         let flying = self.sys.fb_flight.is_some();
         self.collect_render();
         self.sys.fb_flush();
@@ -965,27 +1061,65 @@ impl Dreamcast {
             self.present_hires(pw, ph);
         }
         let mut w = Writer::new();
-        w.buf.extend_from_slice(STATE_MAGIC);
+        // Main RAM, video RAM, wave RAM and room for device state.
+        w.buf.reserve(27 * 1024 * 1024);
+        w.buf.extend_from_slice(&self.state_tag());
         self.cpu.save(&mut w);
         self.sys.save(&mut w);
         self.hle.save(&mut w);
         w.u64(self.next_line);
         w.u64(self.frames);
         w.u64(self.vblanks);
-        let (px, fw, fh) = self.framebuffer();
-        w.u32(fw as u32);
-        w.u32(fh as u32);
-        w.u32s(px);
-        w.buf
+        let (pixels, width, height) = self.framebuffer_shared().unwrap_or_else(|| {
+            let (px, width, height) = self.framebuffer();
+            (std::sync::Arc::new(px.to_vec()), width, height)
+        });
+        StateCapture { writer: w, pixels, width, height }
+    }
+
+}
+
+pub struct StateCapture {
+    writer: Writer,
+    pixels: std::sync::Arc<Vec<u32>>,
+    width: usize,
+    height: usize,
+}
+
+impl StateCapture {
+    pub fn framebuffer(&self) -> (&[u32], usize, usize) {
+        (&self.pixels[..self.width * self.height], self.width, self.height)
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        self.writer.u32(self.width as u32);
+        self.writer.u32(self.height as u32);
+        self.writer.u32s(&self.pixels[..self.width * self.height]);
+        self.writer.buf
+    }
+}
+
+impl Dreamcast {
+    fn state_tag(&self) -> [u8; 8] {
+        let mut tag = *STATE_MAGIC;
+        if let Some(cart) = &self.sys.cart {
+            tag[0] ^= 0x80;
+            if cart.board == arcade::Board::Naomi {
+                tag[7] = b'2';
+            }
+            tag[1..7].copy_from_slice(&cart.id.to_le_bytes()[..6]);
+        }
+        tag
     }
 
     /// Load a state; on a malformed one the machine is left as it was.
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
-        if data.len() < 8 || &data[..8] != STATE_MAGIC {
+        if data.len() < 8 || data[..8] != self.state_tag() {
             return Err("not a Dreamcast savestate".into());
         }
         let backup = self.save_state();
         let res = self.load_inner(&data[8..]);
+        if res.is_ok() { self.sys.protected_read = false; }
         if res.is_err() {
             let _ = self.load_inner(&backup[8..]);
         }
@@ -996,6 +1130,7 @@ impl Dreamcast {
         let mut r = Reader::new(data);
         self.cpu.load(&mut r)?;
         self.sys.load(&mut r)?;
+        hle::restore_drive(&mut self.sys);
         self.hle.load(&mut r)?;
         self.next_line = r.u64()?;
         self.frames = r.u64()?;

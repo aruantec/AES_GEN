@@ -85,7 +85,7 @@ pub const ID_LEAVE: u32 = 0x303;
 const RESET_CODE: u32 = 0x0800;
 const EXC_STUBS: u32 = 0x1000;
 const SERVICE_STUBS: u32 = 0x2000;
-const DISPATCH: [u32; 2] = [0x4000, 0x6000];
+pub(super) const DISPATCH: [u32; 2] = [0x4000, 0x6000];
 /// The backup library's table in the ROM.
 pub const BUP_TABLE: u32 = 0x0000_7E00;
 /// Where the AIP returns to.
@@ -262,10 +262,29 @@ pub fn rom_for(slave_stack: u32) -> Vec<u8> {
     for cpu in 0..2 {
         let common = DISPATCH[cpu];
         put(&mut rom, common, &dispatch_common(cpu, common));
+        // Until ID_ENTER installs the selected SCU priority mask the
+        // old one is still live. A V-blank interrupt in this window can
+        // wait on the very DMA completion it preempted. Mask interrupts
+        // after saving R0, then enter the shared prologue at its usual
+        // address so existing states retain their return addresses.
+        let guarded = common + 0x100;
+        if cpu == 0 {
+            let bra = (common as i64 - (guarded as i64 + 8)) / 2;
+            let words = [
+                0x9002u16, // MOV.W @(2,PC),R0
+                0x400E,    // LDC R0,SR
+                0xA000 | (bra as u16 & 0x0FFF),
+                0x0009,
+                0x00F0,
+            ];
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+            put(&mut rom, guarded, &bytes);
+        }
         for v in 0..128u32 {
             let at = dispatcher(cpu, v);
+            let target = if cpu == 0 && (0x40..0x60).contains(&v) { guarded } else { common };
             // MOV.L R1,@-R15; MOV #v,R1; BRA common; MOV.L R0,@-R15
-            let bra = (common as i64 - (at as i64 + 4 + 4)) / 2;
+            let bra = (target as i64 - (at as i64 + 4 + 4)) / 2;
             let words = [
                 0x2F16u16,
                 0xE100 | (v as u16 & 0xFF),

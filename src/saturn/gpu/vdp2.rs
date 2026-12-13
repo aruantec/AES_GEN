@@ -699,6 +699,7 @@ mod tests {
                 let (_, native) = draw(&mut r, &mut v, &Some((fb.clone(), width, bits8)), k);
                 let rows = (fb.len() / (width * if bits8 { 1 } else { 2 })) as u32;
                 let job = crate::saturn::vdp1::SpriteJob {
+                    smooth_rgb: false,
                     prims: Vec::new(),
                     vram: vec![0; 0x80000],
                     base: fb.clone(),

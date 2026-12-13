@@ -3,6 +3,84 @@
 
 use super::*;
 
+#[test]
+fn harrier_master_has_extra_draw_time_without_advancing_the_bus() {
+    let path = tiny_disc(&counting_program());
+    for (id, level, expected) in [("T-00000", 15, 9600), ("GS-9108", 0, 9600), ("GS-9108", 15, 38400)] {
+        let mut s = Saturn::load(&path).unwrap();
+        s.product = id.into();
+        s.bus.wram_h[0x6343] = level;
+        s.bus.wram_h[0x6347] = level;
+        let start = s.bus.now;
+        let before = s.stats.master_clocks + s.stats.master_idle;
+        s.run_clocks(9600);
+        assert_eq!(s.bus.now - start, 9600);
+        let used = s.stats.master_clocks + s.stats.master_idle - before;
+        assert!(used.abs_diff(expected) < 96, "{id} ran {used} clocks");
+    }
+}
+
+// A reset followed by a self-branch in the GS-9108 driver waits
+// forever without a new reset pulse. A normal idle loop must stay put.
+#[test]
+fn harrier_sound_wait_restarts_only_the_parked_driver() {
+    let path = tiny_disc(&counting_program());
+    for (id, instruction, expected) in [
+        ("T-00000", 0x4e70, 0),
+        ("GS-9108", 0x4e71, 0),
+        ("GS-9108", 0x4e70, 0x1234),
+    ] {
+        let mut sat = Saturn::load(&path).unwrap();
+        sat.product = id.into();
+        let s = &mut sat.bus.scsp;
+        s.write16(2, 0x4000);
+        s.write16(6, 0xe18);
+        s.write16(0xe18, instruction);
+        s.write16(0xe1a, 0x60fe);
+        s.set_cpu_running(true);
+        s.run(4, &[]);
+        // A fresh start now reaches a marker write and an idle loop.
+        s.write16(6, 0x240);
+        for (i, w) in [0x33fc, 0x1234, 0, 0x1000, 0x60fe].into_iter().enumerate() {
+            s.write16(0x240 + 2 * i as u32, w);
+        }
+        sat.run_frame();
+        assert_eq!(sat.bus.scsp.read16(0x1000), expected, "{id} {instruction:x}");
+    }
+}
+
+#[test]
+fn xmen_logo_skip_does_not_play_reused_sound_ram() {
+    let path = tiny_disc(&counting_program());
+    for (product, end, silent) in [
+        ("T-1226G", 0xffff, true),
+        ("T-00000", 0xffff, false),
+        ("T-1226G", 0x1000, false),
+    ] {
+        let mut sat = Saturn::load(&path).unwrap();
+        sat.product = product.into();
+        let s = &mut sat.bus.scsp;
+        s.write16(0x100400, 0x20f);
+        for (off, control, pan) in [(0, 0x0832, 0xef00), (32, 0x0833, 0xff00)] {
+            let a = 0x100000 + off;
+            s.write16(a + 6, end);
+            s.write16(a + 8, 0x1f);
+            s.write16(a + 10, 0x1f);
+            s.write16(a + 22, pan);
+            s.write16(a, control | 0x1000);
+        }
+        s.run(100, &[]);
+        sat.bus.smpc.write8(0x1f, 0x07);
+        sat.bus.smpc.run(10_000);
+        sat.smpc_actions();
+        sat.take_audio();
+        sat.bus.scsp.ram[0x20000..0x40000].fill(0x50);
+        sat.bus.scsp.run(2048, &[]);
+        let audio = sat.take_audio();
+        assert_eq!(audio[2048..].iter().all(|&x| x == 0), silent, "{product} {end:x}");
+    }
+}
+
 /// The FRT vectors and the input capture reach the chip (its own hooks:
 /// VCRC / VCRD as the start-up leaves them, ICR = FRC and ICF set).
 #[test]
@@ -209,6 +287,29 @@ fn real_game() -> Option<std::path::PathBuf> {
     }
 }
 
+/// AES_SAT_GAME = GS-9108, AES_HARRIER_STATE = raw Stage 1 state,
+/// in motion before firing. Count stale PCM, even if video stays at 60 Hz.
+#[test]
+#[ignore]
+fn harrier_shots_keep_the_pcm_ring_fed() {
+    let path = real_game().expect("set AES_SAT_GAME");
+    let mut sat = Saturn::load(&path).unwrap();
+    assert_eq!(sat.product(), "GS-9108");
+    let state = std::env::var_os("AES_HARRIER_STATE").expect("raw Stage 1 state");
+    sat.load_state(&std::fs::read(state).unwrap()).unwrap();
+    let mut audio = Vec::new();
+    for frame in 0..600 {
+        let fire = (30..542).contains(&frame) && (frame - 30) % 32 < 6;
+        sat.set_inputs(Inputs { pads: [if fire { smpc::pad::B } else { 0 }, 0] });
+        sat.run_frame();
+        audio.extend(sat.take_audio());
+    }
+    let frames = audio.chunks_exact(2);
+    let stale = frames.clone().zip(frames.skip(8192)).filter(|(a, b)| a == b).count();
+    eprintln!("{stale} identical stereo samples one loop apart");
+    assert!(stale < 1024, "replayed at least one full PCM page");
+}
+
 /// A real disc (read in place, never written): it boots without a BIOS,
 /// draws, plays sound, and a savestate round trip continues identically.
 #[test]
@@ -274,6 +375,12 @@ fn priority_table_opens_the_interrupts_a_routine_allows() {
     // SYS_CHGUIPR ($06000280 = service id $20), then a V-blank-in entry.
     b.write32(port, table);
     b.write32(port + hle::PORT_CALL, 0x20);
+    // The calling program can reuse its temporary table after installation.
+    b.write32(table, 0xDDDD_DDDD);
+    let mut w = Writer::new();
+    b.save(&mut w);
+    let mut b = Bus::new(hle::rom(), true);
+    b.load(&mut Reader::new(&w.buf)).unwrap();
     b.write32(port, 0x40);
     // A service answer (SYS_TASSEM: 1 = taken) is read back by the stub.
     b.write32(port + hle::PORT_CALL, 0x4C);
@@ -484,4 +591,69 @@ fn recompiler_divergence_on_a_game() {
         }
     }
     panic!("frame {f} differs but no turn showed it");
+}
+
+#[test]
+fn cartridge_longword_cost_scales_with_work_ram() {
+    let mut b = Bus::new(hle::rom(), true);
+    b.cart = cart::Cart::new(cart::Cartridge::Ram4M);
+    b.read32(0x0600_8000);
+    let work = b.take_wait();
+    b.write32(cart::DRAM0, 0x1234_5678);
+    assert_eq!(b.take_wait(), work * 4);
+    assert_eq!(b.read32(cart::DRAM0), 0x1234_5678);
+    assert_eq!(b.take_wait(), work * 4);
+}
+
+#[test]
+fn legacy_dma_recovery_requires_matching_dispatch_frames() {
+    let mut b = Bus::new(hle::rom(), true);
+    let sp = 0x0600_1f00;
+    let ret = sp + 80;
+    b.scu.ims = 0;
+    b.write32(hle::PORT_PHYS, 0x41);
+    b.write32(hle::PORT_PHYS + hle::PORT_CALL, hle::ID_ENTER);
+    b.scu.ims = 0;
+    b.write32(hle::MASTER_VBR + 4 * 0x4b, hle::dispatcher(0, 0x4b));
+    b.write32(sp, 0x403a);
+    b.write32(ret - 4, 0x4b);
+    b.write32(ret, 0x4010);
+    b.write32(ret + 4, 0x50);
+    b.write32(ret + 8, 123);
+    b.resume_dma_entry(sp, hle::MASTER_VBR);
+    assert_eq!(b.read32(ret), 0x4010);
+    assert_eq!(b.scu.ist & 0x800, 0);
+    b.write32(ret - 40, 123);
+    b.resume_dma_entry(sp, hle::MASTER_VBR);
+    assert_eq!(b.read32(ret), 0x4042);
+    assert_eq!(b.read16(0x4042), 0x4f06); // resume at the MACH pop
+    assert_ne!(b.scu.ist & 0x800, 0);
+}
+
+#[test]
+fn dma_dispatch_installs_its_priority_before_accepting_vblank() {
+    let mut b = Bus::new(hle::rom(), true);
+    let mut chip = Sh7604::new(true);
+    chip.reset(&mut View { b: &mut b });
+    chip.cpu.vbr = hle::MASTER_VBR;
+    chip.cpu.r[15] = 0x0600_2000;
+    chip.cpu.sr = 0x50;
+    chip.cpu.pc = hle::dispatcher(0, 0x4b);
+    b.scu.ims = 0;
+    b.write32(hle::MASTER_VBR + 4 * 0x41, hle::dispatcher(0, 0x41));
+    b.write32(hle::USER_TABLE[0] + 4 * 0x4b, 0x0601_0000);
+    b.write32(hle::PORT_PHYS, 0x0600_8000);
+    b.write32(0x0600_8000 + 4 * 11, 0xbfff);
+    b.write32(hle::PORT_PHYS + hle::PORT_CALL, 0x20);
+    for _ in 0..80 {
+        if chip.cpu.pc == 0x4010 {
+            b.scu.raise(scu::VBLANK_OUT);
+        }
+        if chip.cpu.pc == 0x0601_0000 {
+            break;
+        }
+        chip.step(&mut View { b: &mut b });
+    }
+    assert_eq!(chip.cpu.pc, 0x0601_0000);
+    assert_ne!(b.scu.ist & (1 << scu::VBLANK_OUT), 0);
 }
