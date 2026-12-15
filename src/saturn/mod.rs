@@ -513,11 +513,18 @@ impl Saturn {
         self.lazy = on;
     }
 
-    /// Lazy presentation: take the GPU's picture if it is finished (the
-    /// previous one stays up otherwise).
+    /// Manual page changes can span several refreshes. Keep a fixed one-field
+    /// pipeline so a fast GPU completion cannot move a swap one tick early.
+    pub fn buffered_presentation(&self) -> bool {
+        self.lazy && self.gpu_active() && self.bus.vdp1.manual_pages()
+    }
+
+    /// Automatic pages may be picked up immediately. For manual pages
+    /// gpu_frame collects the previous field before submitting the next.
     pub fn refresh_picture(&mut self) {
         #[cfg(feature = "host-gpu")]
         if self.submitted
+            && !self.buffered_presentation()
             && let Some(g) = self.gpu.as_mut()
             && g.ready()
         {

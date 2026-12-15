@@ -404,8 +404,12 @@ impl Vdp1 {
         self.draw_fb
     }
 
+    pub(super) fn manual_pages(&self) -> bool {
+        self.fbcr & 3 == 3
+    }
+
     pub(super) fn draws_on_manual_swap(&self) -> bool {
-        self.fbcr & 3 == 3 && self.ptmr == 2
+        self.manual_pages() && self.ptmr == 2
     }
 
     pub fn display(&self) -> Display<'_> {

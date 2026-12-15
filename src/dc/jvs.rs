@@ -55,6 +55,8 @@ impl Bridge {
                         button::B,
                         button::X,
                         button::Y,
+                        button::C,
+                        button::Z,
                     ]
                     .iter()
                     .enumerate()
@@ -207,7 +209,7 @@ mod tests {
     fn held_coin_and_pending_poll_survive_state_load() {
         let mut io = Bridge::default();
         let pad = Pad {
-            buttons: button::START | button::A,
+            buttons: button::START | button::A | button::C | button::Z,
             lt: 255,
             ..Pad::default()
         };
@@ -224,7 +226,7 @@ mod tests {
             .into_iter()
             .flat_map(u32::to_le_bytes)
             .collect();
-        assert_eq!(&packet[29..41], &[1, 1, 0, 0x82, 0, 0, 0, 1, 0, 1, 0, 0]);
+        assert_eq!(&packet[29..41], &[1, 1, 0, 0x82, 0x30, 0, 0, 1, 0, 1, 0, 0]);
         assert_eq!(after.coins, 1);
         assert!(after.pending.is_empty());
     }

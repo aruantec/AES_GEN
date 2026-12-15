@@ -20,6 +20,21 @@ fn harrier_master_has_extra_draw_time_without_advancing_the_bus() {
     }
 }
 
+#[cfg(feature = "host-gpu")]
+#[test]
+fn manual_page_presentation_has_a_fixed_phase() {
+    let path = tiny_disc(&counting_program());
+    let mut s = Saturn::load(&path).unwrap();
+    let Ok(gpu) = gpu::Renderer::open() else { return };
+    s.gpu = Some(gpu);
+    s.bus.vdp1.write16(0x100002, 3);
+    assert!(!s.buffered_presentation());
+    s.set_lazy_present(true);
+    assert!(s.buffered_presentation());
+    s.bus.vdp1.write16(0x100002, 0);
+    assert!(!s.buffered_presentation());
+}
+
 #[test]
 fn panzer_master_time_requires_manual_swap_and_auto_draw() {
     let path = tiny_disc(&counting_program());

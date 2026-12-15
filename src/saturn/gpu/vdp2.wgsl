@@ -283,12 +283,13 @@ fn nbg(i: u32, X: u32) -> Px {
     var xc: i32;
     if mz > 1u || k == 1u { xc = x0 + dx * i32(hm); } else { xc = x0 + fdiv(dx * i32(X), i32(k)); }
     var yy = Li(o + 14u);
-    if k > 1u && mz <= 1u {
+    // Vertical line scroll selects an independent source row for each line.
+    if k > 1u && mz <= 1u && (L(o + 15u) & 2u) == 0u {
         // finer rows: toward the next row's coordinate when it continues
         let d = Ni(o + 14u) - yy;
         if d > 0 && d < 0x800 { yy += fdiv(d * SUB, i32(k)); }
     }
-    if L(o + 15u) != 0u { yy += Li(o + 16u + hm / 8u); }
+    if (L(o + 15u) & 1u) != 0u { yy += Li(o + 16u + (hm + (u32(x0 >> 8u) & 7u)) / 8u); }
     let x = u32(xc >> 8u);
     let y = u32(yy >> 8u);
     if c.bitmap {

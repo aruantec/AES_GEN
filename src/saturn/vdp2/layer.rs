@@ -331,7 +331,7 @@ fn draw_nbg(n: &Nbg, w: usize, m: &Mem, out: &mut [Px]) {
             let hm = mosaic_src(h, mz);
             let x = ((n.x0 + n.dx * hm as i64) >> 8) as u32;
             let yy = if n.vcs {
-                n.y + n.vcs_y[hm / 8] as i64
+                n.y + n.vcs_y[(hm + ((n.x0 >> 8) as usize & 7)) / 8] as i64
             } else {
                 n.y
             };
@@ -358,7 +358,7 @@ fn draw_nbg(n: &Nbg, w: usize, m: &Mem, out: &mut [Px]) {
         let hm = mosaic_src(h, mz);
         let x = ((n.x0 + n.dx * hm as i64) >> 8) as u32 & fw;
         let yy = if n.vcs {
-            n.y + n.vcs_y[hm / 8] as i64
+            n.y + n.vcs_y[(hm + ((n.x0 >> 8) as usize & 7)) / 8] as i64
         } else {
             n.y
         };

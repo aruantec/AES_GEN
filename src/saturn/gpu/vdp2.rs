@@ -152,7 +152,7 @@ pub fn pack_line(s: &LineSnap, o: &mut [u32]) {
         o[b0 + 12] = w(n.x0);
         o[b0 + 13] = w(n.dx);
         o[b0 + 14] = w(n.y);
-        o[b0 + 15] = b(n.vcs);
+        o[b0 + 15] = b(n.vcs) | (b(n.line_y) << 1);
         if n.vcs {
             for (j, v) in n.vcs_y.iter().enumerate() {
                 o[b0 + 16 + j] = *v as u32;
@@ -511,6 +511,7 @@ mod tests {
                         0x2001 | (((i >> 6) as u16 & 1) << 12),
                     );
                 }
+                w(&mut v, 0x70, 4); // First visible cell is only four pixels wide.
                 w(&mut v, reg::SCRCTL, 0x01);
                 w(&mut v, reg::VCSTAU, 1);
                 w(&mut v, reg::VCSTAU + 2, 0x8000);
@@ -664,6 +665,24 @@ mod tests {
         let (pic, _, h) = r.finish().unwrap();
         assert_eq!(h, 448);
         assert_eq!(&pic[..], v.framebuffer().0);
+    }
+
+    #[test]
+    fn vertical_line_scroll_preserves_independent_rows() {
+        let Some(mut r) = open() else { return };
+        let mut v = cell_scene();
+        w(&mut v, reg::SCRCTL, 6);
+        w(&mut v, reg::LSTA0U, 1);
+        w(&mut v, reg::LSTA0U + 2, 0x8000);
+        for y in 0..256u32 {
+            wv32(&mut v, 0x30000 + y * 8, (y % 5) << 16);
+            wv32(&mut v, 0x30004 + y * 8, (3 * y) << 16);
+        }
+        let (soft, gpu) = draw(&mut r, &mut v, &None, 4);
+        let (_, width, _) = v.framebuffer();
+        for (i, &pixel) in gpu.iter().enumerate() {
+            assert_eq!(pixel, soft[i / (16 * width) * width + (i / 4) % width]);
+        }
     }
 
     #[test]
@@ -928,6 +947,18 @@ mod tests {
             first[..] == second[..],
             "the repeated frame lost the 4x sprite layer"
         );
+        // A held page must be rasterized again if the resolution changed.
+        r.set_scale(2);
+        let src = SpriteSrc::Native {
+            fb: fb.clone(),
+            width: 512,
+            bits8: false,
+            rotate: false,
+        };
+        assert!(r.submit(FrameJob::from_vdp2(&mut v, src)));
+        let (small, ..) = r.finish().unwrap();
+        assert_eq!(small.len() * 4, first.len());
+        r.set_scale(4);
         // A buffer the CPU changed is shown as it is.
         let mut changed = fb;
         changed[2 * (40 * 512 + 40)] ^= 0x7F;
@@ -941,7 +972,7 @@ mod tests {
         let (third, ..) = r.finish().unwrap();
         assert!(first[..] != third[..]);
         let s = r.sprite_stats();
-        assert_eq!((s.prims, s.reused, s.native), (1, 1, 1));
+        assert_eq!((s.prims, s.reused, s.native), (2, 1, 1));
     }
 
     /// Colour RAM rewritten between lines (a raster palette effect): each

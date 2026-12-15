@@ -73,7 +73,7 @@ pub fn forced_software() -> bool {
 /// Every Saturn renderer and test uses this device: creating and
 /// destroying several wgpu devices concurrently in one process crashed
 /// (access violations) or hung in the driver, measured on the AMD Vulkan
-/// driver — a second device per test was what made the test process die
+/// driver â€” a second device per test was what made the test process die
 /// intermittently.
 pub fn core() -> Result<Arc<Core>, String> {
     CORE.get_or_init(|| Core::new().map(Arc::new)).clone()
@@ -271,6 +271,7 @@ impl FrameJob {
 
 /// A frame on the build thread: the job, its buffers, the scale.
 struct Work {
+    reuse_layer: bool,
     job: FrameJob,
     /// The VDP1 job drawn for this frame's sprite layer (the frame's own or
     /// the one still on screen), instead of `job.sprite`.
@@ -284,7 +285,7 @@ struct Work {
 pub struct SpriteStats {
     /// Drawn from the frame's own VDP1 job (k x).
     pub prims: u64,
-    /// Drawn again from the last VDP1 job: the buffer on screen had not
+    /// Reused from the last VDP1 job: the buffer on screen had not
     /// changed since (k x).
     pub reused: u64,
     /// The native frame buffer, nearest-upscaled (no job matched it).
@@ -317,8 +318,8 @@ pub struct Renderer {
     mapped: Arc<AtomicBool>,
     /// Host time the last `finish` waited.
     pub wait_ns: u64,
-    /// The last VDP1 job: drawn again while the buffer on screen still
-    /// holds exactly what it drew.
+    /// Resolution of the resident VDP1 output for last_prims.
+    layer_scale: u32,
     last_prims: Option<Arc<crate::saturn::vdp1::SpriteJob>>,
     stats: SpriteStats,
 }
@@ -334,7 +335,12 @@ fn build(core: &Core, mut w: Work, mapped: Arc<AtomicBool>) -> Done {
     let sprite = match (&w.prims, &j.sprite) {
         (Some(sj), _) => {
             // The VDP1 layer at k x first, bound as the VDP2's sprite source.
-            let buf = g1.encode(&core.device, &core.queue, sj, w.k, &mut enc);
+            // Only VDP2 needs to run again while the same sprite page is held.
+            let buf = if w.reuse_layer {
+                g1.previous_output()
+            } else {
+                g1.encode(&core.device, &core.queue, sj, w.k, &mut enc)
+            };
             vdp2::SpriteIn::Gpu(buf, sj.width, sj.height, sj.bits8)
         }
         (None, sprite) => match sprite {
@@ -398,6 +404,7 @@ impl Renderer {
             back: None,
             mapped,
             wait_ns: 0,
+            layer_scale: 0,
             last_prims: None,
             stats: SpriteStats::default(),
         })
@@ -429,12 +436,18 @@ impl Renderer {
         };
         let k = self.scale;
         let mut job = job;
+        let held = matches!(job.sprite, SpriteSrc::Native { .. });
         let prims = self.sprite_job(&mut job.sprite);
+        let reuse_layer = held && prims.is_some() && self.layer_scale == k;
+        if prims.is_some() {
+            self.layer_scale = k;
+        }
         self.pending = Some((job.width as usize, job.height as usize, k));
         self.mapped.store(false, Ordering::Release);
         self.jobs
             .send((
                 Work {
+                    reuse_layer,
                     job,
                     prims,
                     bufs,
@@ -449,7 +462,7 @@ impl Renderer {
     /// running below 60 frames a second shows the same buffer for several
     /// frames: only the frame that changed buffers brings a job, the
     /// others come with the native buffer. While that buffer still holds
-    /// exactly what the last job drew, the last job is drawn again (the
+    /// exactly what the last job drew, the last job can be reused (the
     /// layer stays at k x instead of dropping to 1x every other frame).
     fn sprite_job(&mut self, src: &mut SpriteSrc) -> Option<Arc<crate::saturn::vdp1::SpriteJob>> {
         match std::mem::replace(src, SpriteSrc::None) {
@@ -471,7 +484,11 @@ impl Renderer {
                     && j.bits8 == bits8
                     && j.rotate == rotate
                 {
-                    self.stats.reused += 1;
+                    if self.layer_scale == self.scale {
+                        self.stats.reused += 1;
+                    } else {
+                        self.stats.prims += 1;
+                    }
                     return Some(j.clone());
                 }
                 self.stats.native += 1;

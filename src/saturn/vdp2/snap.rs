@@ -96,8 +96,9 @@ pub struct Nbg {
     pub dx: i64,
     /// Map Y of this line (8 fraction bits).
     pub y: i64,
-    /// Vertical cell scroll: `vcs_y[dot / 8]` is added to `y`.
+    /// Vertical cell scroll starts in the cell containing the first source dot.
     pub vcs: bool,
+    pub line_y: bool,
     pub vcs_y: [i32; MAX_CELLS],
 }
 
@@ -115,6 +116,7 @@ impl Default for Nbg {
             dx: 0x100,
             y: 0,
             vcs: false,
+            line_y: false,
             vcs_y: [0; MAX_CELLS],
         }
     }
@@ -450,6 +452,7 @@ impl Vdp2 {
         };
         let vm = v - v % mzv;
         n.vcs = false;
+        n.line_y = false;
         if slot >= 2 {
             let b = reg::SCXN2 + 4 * (slot - 2);
             n.x0 = ((self.r(b) & 0x7FF) as i64) << 8;
@@ -467,6 +470,7 @@ impl Vdp2 {
         let zy = fix(12, 7);
         let scr = self.r(reg::SCRCTL) >> (8 * slot);
         let (lscx, lscy, lzmx) = (scr & 2 != 0, scr & 4 != 0, scr & 8 != 0);
+        n.line_y = lscy;
         let lss = ((scr >> 4) & 3) as u32;
         let count = lscx as u32 + lscy as u32 + lzmx as u32;
         if count > 0 {
@@ -512,7 +516,9 @@ impl Vdp2 {
             let both = self.r(reg::SCRCTL) & 0x0101 == 0x0101;
             let (stride, first) = if both { (8, 4 * slot as u32) } else { (4, 0) };
             let base = table_addr(self.r(reg::VCSTAU), self.r(reg::VCSTAU + 2), false);
-            let cells = (w as usize).div_ceil(8).min(MAX_CELLS);
+            // A partially visible first cell also exposes a cell on the right.
+            let phase = (n.x0 >> 8) as usize & 7;
+            let cells = (w as usize + phase).div_ceil(8).min(MAX_CELLS);
             for c in 0..cells {
                 let r = vram32(&self.vram[..], base + first + c as u32 * stride);
                 n.vcs_y[c] = ((r >> 8) & 0x7FFFF) as i32;

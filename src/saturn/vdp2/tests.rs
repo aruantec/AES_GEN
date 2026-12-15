@@ -267,6 +267,27 @@ fn line_scroll_per_line() {
 }
 
 #[test]
+fn vertical_scroll_advances_at_the_wrapped_bitmap_cell() {
+    let mut v = base();
+    w(&mut v, reg::BGON, 1);
+    w(&mut v, reg::CHCTLA, 0x42);
+    w(&mut v, reg::PRINA, 1);
+    w(&mut v, reg::SCRCTL, 7);
+    w(&mut v, reg::VCSTAU, 1);
+    w(&mut v, reg::VCSTAU + 2, 0x8000);
+    w(&mut v, reg::LSTA0U, 1);
+    w(&mut v, reg::LSTA0U + 2, 0x9000);
+    wv32(&mut v, 0x32000, 508 << 16);
+    wv32(&mut v, 0x32004, 0);
+    wv32(&mut v, 0x30004, 1 << 16);
+    wv32(&mut v, 511 * 4, 0x8000_00ff);
+    wv32(&mut v, 512 * 4, 0x8000_ff00);
+    lines(&mut v, 1, &SpriteFb::none());
+    assert_eq!(px(&v, 3, 0), 0xff0000);
+    assert_eq!(px(&v, 4, 0), 0x00ff00);
+}
+
+#[test]
 fn vertical_cell_scroll() {
     let mut v = cell_scene();
     w(&mut v, reg::SCRCTL, 0x01);

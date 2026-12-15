@@ -256,6 +256,10 @@ impl Vdp1Gpu {
         }
     }
 
+    pub(super) fn previous_output(&self) -> &wgpu::Buffer {
+        sb(&self.out)
+    }
+
     /// Records the job at `k` (clamped to 1..=4) into `enc`; returns the
     /// output buffer (valid once `enc` is submitted): `width * k` x
     /// `height * k` u32, row-major.
