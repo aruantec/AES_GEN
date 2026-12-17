@@ -88,27 +88,41 @@ pub fn header_title(header: &mut [u8]) -> Option<String> {
 
 impl Cart {
     pub(super) fn m2_key(&self) -> Option<u32> {
-        // EPR-23689, 317-5073-COM. The board key is separate from the ROM.
-        (self.board == Board::Naomi && self.id == 0x5ad1_71e3_cf97_5725).then_some(0x0007_c010)
+        // IC42 is separate from the ROM. Match the exact program fingerprint.
+        // Board inventory: https://citylan.it/index.php/Naomi_-_Chihiro_-_Triforce
+        match (self.board, self.id) {
+            (Board::Naomi, 0x5ad1_71e3_cf97_5725) => Some(0x0007_c010), // EPR-23689, 317-5073-COM
+            (Board::Naomi, 0x16dc_4284_f26f_3c2b) => Some(0x000b_8dc0), // EPR-23127, 317-5054-COM
+            _ => None,
+        }
     }
 
     pub fn open(
         names: &[String],
         mut read: impl FnMut(usize) -> Result<Vec<u8>, String>,
     ) -> Result<Self, String> {
-        let socket = |s: usize| {
+        let socket = |s: usize, directory: &str| {
             let suffix = format!(".ic{s}");
             names
                 .iter()
-                .position(|name| name.to_ascii_lowercase().ends_with(&suffix))
+                .enumerate()
+                .filter(|(_, name)| name.to_ascii_lowercase().ends_with(&suffix))
+                .min_by_key(|(_, name)| {
+                    let folder = name.rsplit_once(['/', '\\']).map_or("", |(dir, _)| dir);
+                    (folder != directory, !folder.is_empty())
+                })
+                .map(|(index, _)| index)
         };
-        let (board, program, first, base) = if let Some(i) = socket(22) {
+        let (board, program, first, base) = if let Some(i) = socket(22, "") {
             (Board::Naomi, i, 1, 8 * M)
-        } else if let Some(i) = socket(18) {
+        } else if let Some(i) = socket(18, "") {
             (Board::Atomiswave, i, 11, 16 * M)
         } else {
             return Err("Missing NAOMI IC22 or Atomiswave IC18 game program".into());
         };
+        // Merged sets can include a clone's IC1 before the parent's IC1.
+        let directory = names[program].rsplit_once(['/', '\\']).map_or("", |(dir, _)| dir);
+        let socket = |s| socket(s, directory);
         let mut rom = read(program)?;
         if !(0x500..=8 * M).contains(&rom.len()) {
             return Err("Invalid game program size".into());
@@ -131,6 +145,7 @@ impl Cart {
         });
         rom.resize(base, 0xff);
         let end = if board == Board::Naomi { 17 } else { 18 };
+        let mut chip_size = 16 * M;
         for i in first..end {
             let Some(index) = socket(i) else {
                 if i == first || (i + 1..end).any(|s| socket(s).is_some()) {
@@ -139,7 +154,10 @@ impl Cart {
                 break;
             };
             let mut data = read(index)?;
-            if data.len() != 16 * M {
+            if board == Board::Naomi && i == first && data.len() == 8 * M {
+                chip_size = 8 * M;
+            }
+            if data.len() != chip_size {
                 return Err(format!("Unsupported IC{i} size"));
             }
             if encrypted {
@@ -277,6 +295,60 @@ mod tests {
         assert!(dc.cartridge_error().is_some());
         dc.reset();
         assert!(dc.cartridge_error().is_none());
+    }
+
+    #[test]
+    fn naomi_staging_port_advances_only_in_increment_mode() {
+        let mut sys = Sys::new();
+        sys.cart = Some(Cart {
+            board: Board::Naomi,
+            rom: Arc::new(Vec::new()),
+            id: 0x16dc_4284_f26f_3c2b,
+        });
+        sys.write16(0x5f7000, 0x4202);
+        sys.write16(0x5f7004, 0);
+        sys.write16(0x5f7008, 0x1234);
+        assert_eq!(sys.read16(0x5f7004), 0);
+        sys.write16(0x5f7000, 0xc202);
+        sys.write16(0x5f7008, 0x5678);
+        sys.write16(0x5f7008, 0x9abc);
+        assert_eq!(sys.read16(0x5f7004), 4);
+    }
+
+    #[test]
+    fn m2_identity_is_bound_to_the_program_and_board() {
+        let mut cart = Cart {
+            board: Board::Naomi,
+            rom: Arc::new(Vec::new()),
+            id: 0x16dc_4284_f26f_3c2b,
+        };
+        assert_eq!(cart.m2_key(), Some(0x000b_8dc0));
+        cart.board = Board::Atomiswave;
+        assert_eq!(cart.m2_key(), None);
+        cart.board = Board::Naomi;
+        cart.id ^= 1;
+        assert_eq!(cart.m2_key(), None);
+    }
+
+    #[test]
+    fn naomi_small_sockets_are_contiguous_and_prefer_parent() {
+        let names = ["clone/00.ic1", "game.ic22", "data.ic1", "data.ic2"].map(String::from);
+        let cart = Cart::open(&names, |i| match i {
+            1 => {
+                let mut header = vec![0; 0x500];
+                header[..8].copy_from_slice(b"NAOMI   ");
+                Ok(header)
+            }
+            2 | 3 => Ok(vec![i as u8; 8 * M]),
+            _ => panic!("read clone instead of parent"),
+        }).unwrap();
+        assert_eq!(cart.rom.len(), 24 * M);
+        assert_eq!(cart.pio(8 * M), 0x0202);
+        assert_eq!(cart.pio(16 * M), 0x0303);
+        let mut regs = [0; 7];
+        regs[3] = 0xff;
+        regs[4] = 0xfffe;
+        assert_eq!(cart.transfer(&regs, 4), [2, 2, 3, 3]);
     }
 
     #[test]

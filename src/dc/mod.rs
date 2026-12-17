@@ -237,6 +237,7 @@ impl Dreamcast {
         sys.aica.wave.resize(8 << 20, 0);
         if cart.board == arcade::Board::Naomi {
             sys.ram.expand();
+            sys.vram.expand();
             sys.maple.bridge = Some(Default::default());
             // Board identity fields read by the application at power-on.
             let maker = b"COPYRIGHT (C)SEGA ENTERPRISES,LTD.\01998 All rights reserved by SEGA ENTERPRISES,LTD.\0";
@@ -881,7 +882,7 @@ impl Dreamcast {
                 }
                 for set in 0..if p.two_volume { 2 } else { 1 } {
                     let k = pvr::tex::TexKey::new(pvr, p.tex[set], p.tsp[set]);
-                    let a = k.addr() & pvr::VRAM_MASK as usize;
+                    let a = k.addr() & (self.sys.vram.len() - 1);
                     spans.push((a, a + k.span()));
                 }
             }

@@ -427,6 +427,56 @@ fn a_split_quad_volume_has_no_seam() {
 }
 
 #[test]
+fn naomi_upper_textures_do_not_overwrite_regions_or_frame_buffers() {
+    use super::pvr::tex::{TexCache, TexKey};
+    use aruangen_sh4::Bus;
+    let mut s = super::bus::Sys::default();
+    s.write32(0x0400_1000, 0xFC00_FC00);
+    assert_eq!(s.read32(0x0480_1000), 0xFC00_FC00); // Dreamcast mirror
+    s.vram.expand();
+    let mut cache = TexCache::default();
+    let key = TexKey::new(&s.pvr, 0x80_1000 >> 3, 0);
+    cache.begin(&s.vram);
+    cache.get(key, &s.vram, &s.pvr);
+    s.write_burst(0x1180_1000, &[0x83E0_83E0; 8]);
+    assert_eq!(s.read32(0x0500_0800), 0xFC00_FC00);
+    assert_eq!(s.read32(0x0580_0800), 0x83E0_83E0);
+    cache.begin(&s.vram);
+    assert_eq!(cache.get(key, &s.vram, &s.pvr).levels[0][0], 0xFF00_FF00);
+    let fb = soft::FbTarget {
+        ctrl: 1, stride: 8, sof: 0xC0_0800,
+        x_clip: 3 << 16, y_clip: 0, half: false,
+    };
+    s.fb_hold(fb, vec![0x00FF_FFFF; 4], 4, 1);
+    assert_eq!(s.read16(0x0400_1004), 0);
+    assert_eq!(s.fb_stash.len(), 1);
+    assert_eq!(s.read16(0x0480_1004), 0xFFFF);
+    assert!(s.fb_stash.is_empty());
+}
+
+#[test]
+fn legacy_naomi_state_recovers_grid_when_texture_overwrote_region_table() {
+    use super::pvr::VRAM_SIZE;
+    let mut vram = Vram::new();
+    vram.expand();
+    let mut old = vec![0; VRAM_SIZE];
+    wr32_area32(&mut old[..], 0, 0x18C2_20E3);
+    vram.load(&old);
+    assert_eq!(&vram[..VRAM_SIZE], &vram[VRAM_SIZE..]);
+    let mut pvr = Pvr::new();
+    pvr.set(REGION_BASE, 0);
+    pvr.set(TA_GLOB_TILE_CLIP, (14 << 16) | 19);
+    pvr.set(FB_X_CLIP, 639 << 16);
+    pvr.set(FB_Y_CLIP, 479 << 16);
+    let setup = soft::region_setup(&pvr, &vram);
+    assert_eq!((setup.w, setup.h), (640, 480));
+    // A valid offscreen render keeps its own dimensions.
+    wr32_area32(&mut vram, 0, 0x8000_0000 | (7 << 8) | (7 << 2));
+    let setup = soft::region_setup(&pvr, &vram);
+    assert_eq!((setup.w, setup.h), (256, 256));
+}
+
+#[test]
 fn texture_cache_follows_vram_writes_without_rehashing() {
     use super::pvr::tex::{TexCache, TexKey};
     let pvr = Pvr::new();

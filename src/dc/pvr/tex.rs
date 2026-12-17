@@ -165,7 +165,7 @@ pub fn palette(pvr: &Pvr, fmt: u32, i: u32) -> u32 {
 
 #[inline]
 fn rd16(vram: &[u8], a: usize) -> u32 {
-    let a = a & (super::VRAM_SIZE - 2);
+    let a = a & (vram.len() - 2);
     u16::from_le_bytes([vram[a], vram[a + 1]]) as u32
 }
 
@@ -189,7 +189,7 @@ fn decode_level(
         4 => 0xFF80_8080 | (v & 0xFF),
         _ => c1555(v),
     };
-    let vmask = super::VRAM_SIZE - 1;
+    let vmask = vram.len() - 1;
     if key.vq() {
         let (qw, qh) = ((w / 2).max(1), (h / 2).max(1));
         let texel = |x: u32, y: u32| {
@@ -316,7 +316,7 @@ pub fn decode(key: &TexKey, vram: &[u8], pvr: &Pvr) -> Texture {
         let lv = if key.vq() {
             if size == 1 {
                 // One texel: the first entry of the 1 x 1 level's code.
-                let code = vram[(addr + 2048) & (super::VRAM_SIZE - 1)] as usize;
+                let code = vram[(addr + 2048) & (vram.len() - 1)] as usize;
                 let raw = rd16(vram, addr + code * 8);
                 vec![if key.fmt() == 1 {
                     c565(raw)

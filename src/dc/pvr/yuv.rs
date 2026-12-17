@@ -4,7 +4,7 @@
 //! 32 bits: U, Y0, V, Y1), macroblocks left to right, top to bottom.
 
 use super::regs::{TA_YUV_TEX_BASE, TA_YUV_TEX_CNT, TA_YUV_TEX_CTRL};
-use super::{Pvr, VRAM_MASK};
+use super::{Pvr, VramWrite};
 
 #[derive(Default)]
 pub struct Yuv {
@@ -34,7 +34,7 @@ impl Yuv {
         let mbh = ((ctrl >> 8) & 0x3F) + 1;
         let (mx, my) = (self.count % mbw, (self.count / mbw) % mbh);
         let width = mbw * 16;
-        let base = pvr.get(TA_YUV_TEX_BASE) & VRAM_MASK;
+        let base = pvr.get(TA_YUV_TEX_BASE) & vram.mask();
         let blk: Vec<u8> = self.buf.drain(..need).collect();
         for y in 0..16u32 {
             for x in (0..16u32).step_by(2) {
@@ -52,7 +52,7 @@ impl Yuv {
                 };
                 let px = mx * 16 + x;
                 let py = my * 16 + y;
-                let a = (base + (py * width + px) * 2) & VRAM_MASK;
+                let a = (base + (py * width + px) * 2) & vram.mask();
                 let w = u as u32 | (y0 as u32) << 8 | (v as u32) << 16 | (y1 as u32) << 24;
                 let i = (a & !3) as usize;
                 super::VramWrite::put(vram, i, &w.to_le_bytes());

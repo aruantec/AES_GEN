@@ -114,7 +114,7 @@ pub type HiRes = (u32, usize, usize, u32, crate::Picture);
 
 /// The VRAM bytes a render to `fb` of a w x h picture can store to
 /// (the whole of VRAM when it wraps or leaves its bank).
-fn fb_range(fb: &pvr::soft::FbTarget, w: usize, h: usize) -> FbRange {
+fn fb_range(fb: &pvr::soft::FbTarget, w: usize, h: usize, mask: u32) -> FbRange {
     // The last byte: the last pixel of the last row (a range rounded up
     // to whole rows reached into the texture stored right behind the
     // frame buffer, and every frame using it stored the picture).
@@ -124,18 +124,18 @@ fn fb_range(fb: &pvr::soft::FbTarget, w: usize, h: usize) -> FbRange {
         _ => 4,
     };
     let len = h.saturating_sub(1) as u64 * fb.stride as u64 + w as u64 * bpp;
-    let a0 = (fb.sof & pvr::VRAM_MASK) as u64;
+    let a0 = (fb.sof & mask) as u64;
     let a1 = a0 + len;
     if len == 0 || len >= 1 << 22 || a0 >> 22 != (a1 - 1) >> 22 {
         FbRange {
             lo: 0,
-            hi: pvr::VRAM_SIZE,
+            hi: mask as usize + 1,
             bank: 2,
         }
     } else {
         FbRange {
-            lo: ((a0 & 0x3F_FFFC) << 1) as usize,
-            hi: ((((a1 - 1) & 0x3F_FFFC) << 1) + 8) as usize,
+            lo: pvr::area32(a0 as u32, mask) & !7,
+            hi: (pvr::area32((a1 - 1) as u32, mask) & !7) + 8,
             bank: (a0 >> 22) as u8 & 1,
         }
     }
@@ -362,7 +362,7 @@ impl Sys {
 
     /// A GPU render to `fb` (a w x h picture) was started.
     pub fn fb_started(&mut self, fb: pvr::soft::FbTarget, w: usize, h: usize) {
-        self.fb_flight = Some((fb, fb_range(&fb, w, h)));
+        self.fb_flight = Some((fb, fb_range(&fb, w, h, self.vram.mask())));
     }
 
     /// Wait for the GPU render in flight and take its pictures: the
@@ -408,7 +408,7 @@ impl Sys {
     /// started. A later render to the same frame buffer replaces a
     /// picture nothing looked at.
     pub fn fb_hold(&mut self, fb: pvr::soft::FbTarget, px: Vec<u32>, w: usize, h: usize) {
-        let range = fb_range(&fb, w, h);
+        let range = fb_range(&fb, w, h, self.vram.mask());
         let mut i = 0;
         while i < self.fb_stash.len() {
             let o = &self.fb_stash[i];
@@ -520,10 +520,10 @@ impl Sys {
         };
         let o = a & 0x00FF_FFFC;
         if lmm & 1 != 0 {
-            self.fb_touch_w(pvr::vram32(o), 4);
+            self.fb_touch_w(pvr::area32(o, self.vram.mask()), 4);
             pvr::wr32_area32(&mut self.vram, o, v);
         } else {
-            let i = (o & pvr::VRAM_MASK) as usize;
+            let i = (o & self.vram.mask()) as usize;
             self.fb_touch_w(i, 4);
             self.vram.put(i, &v.to_le_bytes());
         }
@@ -610,6 +610,9 @@ impl Sys {
                 if off == 0x808 && let Some(key) = self.cart.as_ref().and_then(|c| c.m2_key()) {
                     let port = ((self.sb[0x200] & 0x7fff) << 16) | self.sb[0x201];
                     self.security.write(port, v as u16, key);
+                    if (0x4202_0000..=0x4202_ffff).contains(&port) && self.sb[0x200] & 0x8000 != 0 {
+                        self.sb[0x201] = (self.sb[0x201] + 2) & 0xffff;
+                    }
                 }
                 self.sb[(off >> 2) as usize] = v & 65535;
                 if self.cart.as_ref().unwrap().board == super::arcade::Board::Atomiswave {
@@ -880,7 +883,8 @@ impl Sys {
         let ram = r.bytes()?;
         let vram = r.bytes()?;
         let flash = r.bytes()?;
-        if ram.len() != self.ram.len() || vram.len() != pvr::VRAM_SIZE || flash.len() != FLASH_SIZE {
+        let valid_vram = vram.len() == self.vram.len() || vram.len() == pvr::VRAM_SIZE;
+        if ram.len() != self.ram.len() || !valid_vram || flash.len() != FLASH_SIZE {
             return Err("memory sizes".into());
         }
         self.ram.load(&ram);
@@ -1005,9 +1009,9 @@ impl Bus for Sys {
             0x0C..=0x0F => self.ram[a as usize & (self.ram.len() - 1)],
             0x04..=0x07 => {
                 let i = if a >> 24 & 1 == 0 {
-                    (a & pvr::VRAM_MASK) as usize
+                    (a & self.vram.mask()) as usize
                 } else {
-                    pvr::vram32(a)
+                    pvr::area32(a, self.vram.mask())
                 };
                 self.fb_touch(i, 1);
                 self.vram[i]
@@ -1025,11 +1029,11 @@ impl Bus for Sys {
         match a >> 24 {
             0x0C..=0x0F => rd16(&self.ram, a as usize & (self.ram.len() - 1)),
             0x04 | 0x06 => {
-                self.fb_touch((a & pvr::VRAM_MASK) as usize, 2);
-                rd16(&self.vram, (a & pvr::VRAM_MASK) as usize)
+                self.fb_touch((a & self.vram.mask()) as usize, 2);
+                rd16(&self.vram, (a & self.vram.mask()) as usize)
             }
             0x05 | 0x07 => {
-                self.fb_touch(pvr::vram32(a), 2);
+                self.fb_touch(pvr::area32(a, self.vram.mask()), 2);
                 pvr::rd16_area32(&self.vram, a)
             }
             0x00 | 0x02 => self.area0_read(a & 0x01FF_FFFF, 2) as u16,
@@ -1045,11 +1049,11 @@ impl Bus for Sys {
         match a >> 24 {
             0x0C..=0x0F => rd32(&self.ram, a as usize & (self.ram.len() - 1)),
             0x04 | 0x06 => {
-                self.fb_touch((a & pvr::VRAM_MASK) as usize, 4);
-                rd32(&self.vram, (a & pvr::VRAM_MASK) as usize)
+                self.fb_touch((a & self.vram.mask()) as usize, 4);
+                rd32(&self.vram, (a & self.vram.mask()) as usize)
             }
             0x05 | 0x07 => {
-                self.fb_touch(pvr::vram32(a), 4);
+                self.fb_touch(pvr::area32(a, self.vram.mask()), 4);
                 pvr::rd32_area32(&self.vram, a)
             }
             0x00 | 0x02 => self.area0_read(a & 0x01FF_FFFF, 4),
@@ -1065,12 +1069,12 @@ impl Bus for Sys {
         match a >> 24 {
             0x0C..=0x0F => self.ram.put(a as usize & (self.ram.len() - 1), &[v]),
             0x04 | 0x06 => {
-                self.fb_touch_w((a & pvr::VRAM_MASK) as usize, 1);
-                self.vram.put((a & pvr::VRAM_MASK) as usize, &[v])
+                self.fb_touch_w((a & self.vram.mask()) as usize, 1);
+                self.vram.put((a & self.vram.mask()) as usize, &[v])
             }
             0x05 | 0x07 => {
-                self.fb_touch_w(pvr::vram32(a), 1);
-                self.vram.put(pvr::vram32(a), &[v])
+                self.fb_touch_w(pvr::area32(a, self.vram.mask()), 1);
+                self.vram.put(pvr::area32(a, self.vram.mask()), &[v])
             }
             0x00 | 0x02 => self.area0_write(a & 0x01FF_FFFF, v as u32, 1),
             _ => self.unmapped += 1,
@@ -1082,11 +1086,11 @@ impl Bus for Sys {
         match a >> 24 {
             0x0C..=0x0F => self.ram.put(a as usize & (self.ram.len() - 1), &v.to_le_bytes()),
             0x04 | 0x06 => {
-                self.fb_touch_w((a & pvr::VRAM_MASK) as usize, 2);
-                self.vram.put((a & pvr::VRAM_MASK) as usize, &v.to_le_bytes())
+                self.fb_touch_w((a & self.vram.mask()) as usize, 2);
+                self.vram.put((a & self.vram.mask()) as usize, &v.to_le_bytes())
             }
             0x05 | 0x07 => {
-                self.fb_touch_w(pvr::vram32(a), 2);
+                self.fb_touch_w(pvr::area32(a, self.vram.mask()), 2);
                 pvr::wr16_area32(&mut self.vram, a, v)
             }
             0x00 | 0x02 => self.area0_write(a & 0x01FF_FFFF, v as u32, 2),
@@ -1099,11 +1103,11 @@ impl Bus for Sys {
         match a >> 24 {
             0x0C..=0x0F => self.ram.put(a as usize & (self.ram.len() - 1), &v.to_le_bytes()),
             0x04 | 0x06 => {
-                self.fb_touch_w((a & pvr::VRAM_MASK) as usize, 4);
-                self.vram.put((a & pvr::VRAM_MASK) as usize, &v.to_le_bytes())
+                self.fb_touch_w((a & self.vram.mask()) as usize, 4);
+                self.vram.put((a & self.vram.mask()) as usize, &v.to_le_bytes())
             }
             0x05 | 0x07 => {
-                self.fb_touch_w(pvr::vram32(a), 4);
+                self.fb_touch_w(pvr::area32(a, self.vram.mask()), 4);
                 pvr::wr32_area32(&mut self.vram, a, v)
             }
             0x10..=0x13 => self.area4_write32(a, v),

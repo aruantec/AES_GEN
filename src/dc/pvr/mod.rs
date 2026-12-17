@@ -15,7 +15,7 @@ use aruan_snap::{Reader, Result, Writer};
 
 use regs::*;
 
-/// VRAM: 8 MiB, kept in the 64-bit (texture) address layout.
+/// Base VRAM size (NAOMI has twice this), kept in the 64-bit (texture) address layout.
 pub const VRAM_SIZE: usize = 8 << 20;
 pub const VRAM_MASK: u32 = VRAM_SIZE as u32 - 1;
 
@@ -28,16 +28,31 @@ pub fn vram32(a: u32) -> usize {
     ((((a & 0x3F_FFFC) << 1) | ((a >> 20) & 4) | (a & 3)) & VRAM_MASK) as usize
 }
 
+/// NAOMI has another pair of banks above the first 8 MiB.
+#[inline]
+pub(super) fn area32(a: u32, mask: u32) -> usize {
+    vram32(a) | (a & mask & 0x0080_0000) as usize
+}
+
 /// Log2 of the page size VRAM writes are tracked in.
 pub const PAGE_SHIFT: u32 = 10;
 
 /// Something VRAM bytes can be stored into: the tracked `Vram`, or a
 /// plain byte slice (tests).
 pub trait VramWrite {
+    fn mask(&self) -> u32 {
+        VRAM_MASK
+    }
+
     fn put(&mut self, i: usize, b: &[u8]);
 }
 
 impl VramWrite for [u8] {
+    #[inline]
+    fn mask(&self) -> u32 {
+        self.len() as u32 - 1
+    }
+
     #[inline]
     fn put(&mut self, i: usize, b: &[u8]) {
         self[i..i + b.len()].copy_from_slice(b);
@@ -71,6 +86,11 @@ impl std::ops::Deref for Vram {
 
 impl VramWrite for Vram {
     #[inline]
+    fn mask(&self) -> u32 {
+        self.data.len() as u32 - 1
+    }
+
+    #[inline]
     fn put(&mut self, i: usize, b: &[u8]) {
         let t = self.tick.get();
         self.stamp[i >> PAGE_SHIFT] = t;
@@ -88,10 +108,21 @@ impl Vram {
         }
     }
 
+    pub(super) fn expand(&mut self) {
+        self.data.resize(2 * VRAM_SIZE, 0);
+        self.stamp.resize(self.data.len() >> PAGE_SHIFT, 0);
+    }
+
     /// Replace the whole contents (savestates); every page counts as
     /// written.
     pub fn load(&mut self, data: &[u8]) {
-        self.data.copy_from_slice(data);
+        // Legacy NAOMI states stored a single mirrored 8 MiB window.
+        if self.data.len() == 2 * VRAM_SIZE && data.len() == VRAM_SIZE {
+            self.data[..VRAM_SIZE].copy_from_slice(data);
+            self.data[VRAM_SIZE..].copy_from_slice(data);
+        } else {
+            self.data.copy_from_slice(data);
+        }
         let t = self.tick.get();
         self.stamp.fill(t);
     }
@@ -118,24 +149,24 @@ impl Vram {
 
 #[inline]
 pub fn rd32_area32(vram: &[u8], a: u32) -> u32 {
-    let i = vram32(a);
+    let i = area32(a, vram.mask());
     u32::from_le_bytes(vram[i..i + 4].try_into().unwrap())
 }
 
 #[inline]
 pub fn wr32_area32<V: VramWrite + ?Sized>(vram: &mut V, a: u32, v: u32) {
-    vram.put(vram32(a), &v.to_le_bytes());
+    vram.put(area32(a, vram.mask()), &v.to_le_bytes());
 }
 
 #[inline]
 pub fn rd16_area32(vram: &[u8], a: u32) -> u16 {
-    let i = vram32(a);
+    let i = area32(a, vram.mask());
     u16::from_le_bytes([vram[i], vram[i + 1]])
 }
 
 #[inline]
 pub fn wr16_area32<V: VramWrite + ?Sized>(vram: &mut V, a: u32, v: u16) {
-    vram.put(vram32(a), &v.to_le_bytes());
+    vram.put(area32(a, vram.mask()), &v.to_le_bytes());
 }
 
 pub struct Pvr {
@@ -337,7 +368,7 @@ impl Pvr {
                 }
                 2 => {
                     for px in o.iter_mut() {
-                        let i = |k: u32| vram[vram32(a.wrapping_add(k))] as u32;
+                        let i = |k: u32| vram[area32(a.wrapping_add(k), vram.mask())] as u32;
                         *px = i(2) << 16 | i(1) << 8 | i(0);
                         a = a.wrapping_add(3);
                     }

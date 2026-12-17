@@ -64,6 +64,8 @@ pub(super) struct Stream {
     keys: [u128; 2],
     tail: u16,
     left: u32,
+    // Optional cartridge staging RAM, populated by PIO before a stream.
+    staging: Vec<u8>,
 }
 
 impl Stream {
@@ -77,6 +79,14 @@ impl Stream {
 
     pub fn write(&mut self, port: u32, value: u16, key: u32) {
         match port {
+            0x4202_0000..=0x4202_ffff => {
+                let offset = (port & 0xfffe) as usize;
+                if self.staging.is_empty() {
+                    self.staging.resize(65536, 0);
+                }
+                self.staging[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+                return;
+            }
             0x4001_fff8 => self.address = (self.address & 0xffff_0000) | value as u32,
             0x4001_fffa => self.address = (self.address & 0xffff) | ((value as u32) << 16),
             0x4001_fffc => self.program(key, value),
@@ -89,7 +99,12 @@ impl Stream {
         static NETWORKS: std::sync::LazyLock<[Network; 2]> =
             std::sync::LazyLock::new(|| [Network::build(&ADDRESS), Network::build(&DATA)]);
         let offset = self.address as usize * 2;
-        let raw = u16::from_be_bytes(rom.get(offset..offset + 2)?.try_into().ok()?);
+        let bytes = if (0x0200_0000..0x0201_0000).contains(&offset) && !self.staging.is_empty() {
+            &self.staging[offset & 0xffff..]
+        } else {
+            rom.get(offset..)?
+        };
+        let raw = u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?);
         let tag = NETWORKS[0].apply(wire(self.address as u16, &COUNTER), self.keys[0]);
         let k = self.keys[1] ^ route(tag as u32, LINK);
         let value = NETWORKS[1].apply(wire(raw, &PAYLOAD), k);
@@ -120,7 +135,11 @@ impl Stream {
     pub fn save(&self, w: &mut Writer) {
         w.u32(self.address);
         w.u32(self.sequence as u32 | ((self.tail as u32) << 16));
-        w.u32(self.left);
+        // Raw descriptors never reach bit 31. Old states have no staging blob.
+        w.u32(self.left | (u32::from(!self.staging.is_empty()) << 31));
+        if !self.staging.is_empty() {
+            w.bytes(&self.staging);
+        }
     }
 
     pub fn load(&mut self, r: &mut Reader, key: u32) -> Result<()> {
@@ -128,7 +147,16 @@ impl Stream {
         let bits = r.u32()?;
         self.program(key, bits as u16);
         self.tail = (bits >> 16) as u16;
-        self.left = r.u32()?;
+        let count = r.u32()?;
+        self.left = count & 0x7fff_ffff;
+        self.staging.clear();
+        if count >> 31 != 0 {
+            let bytes = r.bytes()?;
+            if bytes.len() != 65536 {
+                return Err("invalid NAOMI staging RAM size".into());
+            }
+            self.staging.extend_from_slice(&bytes);
+        }
         Ok(())
     }
 }
@@ -136,6 +164,30 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_words_use_the_port_byte_order_and_survive_resume() {
+        let mut port = Stream::default();
+        for n in (0..64u32).step_by(2) {
+            port.write(0x4202_0000 + n, u16::from_le_bytes([n as u8, n as u8 + 1]), 0);
+        }
+        port.write(0x4001_fffa, 0x100, 0x456789);
+        port.write(0x4001_fffc, 2, 0x456789);
+        // Same synthetic stream as the ROM test, now entirely from staging RAM.
+        assert_eq!(port.read(&[]), Some(0x291e));
+        let mut w = Writer::new();
+        port.save(&mut w);
+        let mut resumed = Stream::default();
+        resumed.load(&mut Reader::new(&w.buf), 0x456789).unwrap();
+        assert_eq!(resumed.read(&[]), Some(0xe33e));
+
+        // Loading a legacy ROM-only state must discard newer RAM contents.
+        let mut old = Writer::new();
+        Stream::default().save(&mut old);
+        assert_eq!(old.buf.len(), 12);
+        resumed.load(&mut Reader::new(&old.buf), 0x456789).unwrap();
+        assert!(resumed.staging.is_empty());
+    }
 
     #[test]
     fn word_alignment_and_resume() {

@@ -26,7 +26,7 @@ use std::sync::Arc;
 use super::regs::*;
 use super::ta::{Kind, List, Lists, OPAQUE, OPAQUE_MOD, PUNCH, Poly, TRANS, TRANS_MOD, Vertex};
 use super::tex::{TexCache, TexKey, Texture};
-use super::{Pvr, Vram, VramWrite, rd32_area32, vram32};
+use super::{Pvr, Vram, VramWrite, area32, rd32_area32};
 
 /// One triangle ready for rasterizing.
 #[derive(Clone, Copy)]
@@ -65,6 +65,20 @@ pub fn region_setup(pvr: &Pvr, vram: &[u8]) -> Setup {
     let mut a = base;
     for _ in 0..1200 {
         let ctl = rd32_area32(vram, a);
+        // Older NAOMI states can contain texture bytes in place of
+        // region headers. Reserved low bits cannot be tile coordinates.
+        // Recover only when the TA grid and write clip agree.
+        if ctl & 3 != 0 && vram.len() > super::VRAM_SIZE {
+            let grid = pvr.get(TA_GLOB_TILE_CLIP);
+            let (x, y) = (grid & 63, (grid >> 16) & 63);
+            if (x | y) != 0 && x == pvr.get(FB_X_CLIP) >> 21 && y == pvr.get(FB_Y_CLIP) >> 21 {
+                tx = x;
+                ty = y;
+                presort = pvr.get(ISP_FEED_CFG) & 1 != 0;
+                z_clear = true;
+                break;
+            }
+        }
         tx = tx.max((ctl >> 2) & 0x3F);
         ty = ty.max((ctl >> 8) & 0x3F);
         if ctl & (1 << 30) == 0 {
@@ -996,7 +1010,7 @@ pub fn write_back_to<V: VramWrite + ?Sized>(
             };
             let (a, r, g, b) = (ch(c, 24), ch(c, 16), ch(c, 8), ch(c, 0));
             let at = row.wrapping_add(x as u32 * bpp);
-            let put16 = |vram: &mut V, v: u32| vram.put(vram32(at), &(v as u16).to_le_bytes());
+            let put16 = |vram: &mut V, v: u32| vram.put(area32(at, vram.mask()), &(v as u16).to_le_bytes());
             match fmt {
                 0 => put16(
                     vram,
@@ -1013,11 +1027,11 @@ pub fn write_back_to<V: VramWrite + ?Sized>(
                 ),
                 4 => {
                     for (k, v) in [b, g, r].into_iter().enumerate() {
-                        vram.put(vram32(at + k as u32), &[v as u8]);
+                        vram.put(area32(at + k as u32, vram.mask()), &[v as u8]);
                     }
                 }
-                5 => vram.put(vram32(at), &(kval << 24 | r << 16 | g << 8 | b).to_le_bytes()),
-                _ => vram.put(vram32(at), &c.to_le_bytes()),
+                5 => vram.put(area32(at, vram.mask()), &(kval << 24 | r << 16 | g << 8 | b).to_le_bytes()),
+                _ => vram.put(area32(at, vram.mask()), &c.to_le_bytes()),
             }
         }
     }
